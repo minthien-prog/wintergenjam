@@ -51,7 +51,7 @@ function reset() {
   setRoom(0)
   overlay.hidden = false
   document.querySelector('#title').textContent = 'Roll it. Ram them.'
-  document.querySelector('#message').textContent = 'Hold the left mouse button while moving over fresh snow to roll up one tiny ball beneath your feet. Stay close and keep moving to grip, steer, and grow it. Release the mouse to shoot the ball toward your cursor. Bigger balls hit harder and slow you down while you push them. You can have up to five balls in play.'
+  document.querySelector('#message').textContent = 'Hold the left mouse button and move to roll a snowball in front of you. It follows your movement and grows as it rolls over fresh snow. Release the mouse to shoot it toward your cursor. Bigger balls hit harder and slow you down while you roll them. You can have up to five balls in play.'
   document.querySelector('#start').textContent = 'Start run'
   hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
   hud()
@@ -499,7 +499,7 @@ function gripBall(b) {
   const d = Math.hypot(dx, dy) || 1
   s.gripNx = dx / d
   s.gripNy = dy / d
-  hint.textContent = `${s.roomName} · grip engaged · release mouse to shoot at cursor`
+  hint.textContent = `${s.roomName} · ball follows in front · release mouse to shoot at cursor`
 }
 
 function shootBallAt(ballId, cursorX, cursorY) {
@@ -656,6 +656,69 @@ function updateBalls(dt, pushing) {
     b.hitCooldown = Math.max(0, b.hitCooldown - dt)
     const oldX = b.x
     const oldY = b.y
+    const following = pushing && s.mouseHeld && s.rollBallId === b.id && s.gripBallId === b.id && !b.punched
+    if (following) {
+      const previousNx = s.gripNx
+      const previousNy = s.gripNy
+      const currentAngle = Math.atan2(previousNy, previousNx)
+      const facingAngle = Math.atan2(s.p.faceY, s.p.faceX)
+      const angleDelta = Math.atan2(Math.sin(facingAngle - currentAngle), Math.cos(facingAngle - currentAngle))
+      const nextAngle = currentAngle + angleDelta * (1 - Math.exp(-30 * dt))
+      s.gripNx = Math.cos(nextAngle)
+      s.gripNy = Math.sin(nextAngle)
+      const reach = PLAYER_RADIUS + b.size + 5
+      const target = {
+        x: s.p.x + s.gripNx * reach,
+        y: s.p.y + s.gripNy * reach,
+        vx: 0,
+        vy: 0
+      }
+      resolveCircleWalls(target, b.size)
+      resolveArenaBounds(target, b.size)
+      if (!lineClear(oldX, oldY, target.x, target.y)) {
+        s.gripNx = previousNx
+        s.gripNy = previousNy
+        target.x = oldX
+        target.y = oldY
+        const playerX = oldX - previousNx * reach
+        const playerY = oldY - previousNy * reach
+        const safePlayer = { x: playerX, y: playerY, vx: 0, vy: 0 }
+        resolveCircleWalls(safePlayer, PLAYER_RADIUS)
+        resolveArenaBounds(safePlayer, PLAYER_RADIUS)
+        s.p.x = safePlayer.x
+        s.p.y = safePlayer.y
+        s.p.vx = 0
+        s.p.vy = 0
+      }
+      b.x = target.x
+      b.y = target.y
+      const offsetX = b.x - s.p.x
+      const offsetY = b.y - s.p.y
+      const distance = Math.hypot(offsetX, offsetY) || 1
+      const minimumDistance = PLAYER_RADIUS + b.size + 3
+      if (distance < minimumDistance) {
+        const correction = minimumDistance - distance
+        const nx = offsetX / distance
+        const ny = offsetY / distance
+        s.p.x -= nx * correction
+        s.p.y -= ny * correction
+        resolveCircleWalls(s.p, PLAYER_RADIUS)
+        resolveArenaBounds(s.p, PLAYER_RADIUS)
+        const intoBall = s.p.vx * nx + s.p.vy * ny
+        if (intoBall > 0) {
+          s.p.vx -= nx * intoBall
+          s.p.vy -= ny * intoBall
+        }
+      }
+      b.vx = (b.x - oldX) / dt
+      b.vy = (b.y - oldY) / dt
+      const travel = Math.hypot(b.x - oldX, b.y - oldY)
+      const playerTravel = Math.hypot(s.p.x - s.p.prevX, s.p.y - s.p.prevY)
+      b.rolling = travel > 0.1 && playerTravel > 0.1
+      b.rotation += travel / Math.max(b.size, 1)
+      if (b.rolling) useSnow(b, oldX, oldY, b.x, b.y)
+      continue
+    }
     const nextX = b.x + b.vx * dt
     const nextY = b.y + b.vy * dt
     const outOfBounds = nextX < b.size || nextX > W - b.size || nextY < b.size || nextY > H - b.size
@@ -679,11 +742,6 @@ function updateBalls(dt, pushing) {
     const nx = dist > 0.001 ? dx / dist : s.p.faceX
     const ny = dist > 0.001 ? dy / dist : s.p.faceY
     const minDist = PLAYER_RADIUS + b.size
-    const gripped = pushing && s.gripBallId === b.id
-    if (gripped && !lineClear(s.p.x, s.p.y, b.x, b.y)) {
-      s.gripBallId = null
-      s.gripGapTime = 0
-    }
     if (dist < minDist) {
       if (b.punched) {
         breakSet.add(b)
@@ -695,51 +753,9 @@ function updateBalls(dt, pushing) {
       resolveCircleWalls(s.p, PLAYER_RADIUS)
       resolveArenaBounds(s.p, PLAYER_RADIUS)
     }
-    if (gripped && s.gripBallId === b.id) {
-      const gap = Math.max(0, dist - minDist)
-      if (gap <= 8) {
-        const correction = Math.min(gap, 70 * dt)
-        s.p.x += nx * correction
-        s.p.y += ny * correction
-        resolveCircleWalls(s.p, PLAYER_RADIUS)
-        resolveArenaBounds(s.p, PLAYER_RADIUS)
-        s.gripGapTime = 0
-      } else {
-        s.gripGapTime += dt
-        if (s.gripGapTime > 0.12) {
-          s.gripBallId = null
-          s.gripGapTime = 0
-          hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
-        }
-      }
-      const normalBlend = 1 - Math.exp(-16 * dt)
-      const smoothX = s.gripNx + (nx - s.gripNx) * normalBlend
-      const smoothY = s.gripNy + (ny - s.gripNy) * normalBlend
-      const smoothLength = Math.hypot(smoothX, smoothY) || 1
-      s.gripNx = smoothX / smoothLength
-      s.gripNy = smoothY / smoothLength
-      const speedToward = Math.max(0, s.p.vx * s.gripNx + s.p.vy * s.gripNy)
-      if (s.gripBallId === b.id && speedToward > 8) {
-        const along = b.vx * s.gripNx + b.vy * s.gripNy
-        const weight = Math.sqrt(5 / Math.max(5, b.size))
-        const targetSpeed = Math.min(142, speedToward * 0.82) * weight
-        const response = 1 - Math.exp(-12 * dt)
-        const push = (targetSpeed - along) * response
-        b.vx += s.gripNx * push
-        b.vy += s.gripNy * push
-        b.rolling = true
-      }
-    } else if (dist < minDist) {
-      const intoBall = s.p.vx * nx + s.p.vy * ny
-      if (intoBall > 0) {
-        s.p.vx -= nx * intoBall
-        s.p.vy -= ny * intoBall
-      }
-    }
 
     const travel = Math.hypot(b.x - oldX, b.y - oldY)
     b.rotation += travel / Math.max(b.size, 1)
-    if (b.rolling) useSnow(b, oldX, oldY, b.x, b.y)
     resolveCircleWalls(b, b.size, 0.04)
     resolveArenaBounds(b, b.size, 0.02)
     const friction = Math.pow(b.punched ? 0.24 : b.rolling ? 0.34 : 0.12, dt)
@@ -779,10 +795,24 @@ function updateBalls(dt, pushing) {
         const overlap = min - d
         const nx = dx / d
         const ny = dy / d
-        a.x -= nx * overlap * 0.5
-        a.y -= ny * overlap * 0.5
-        b.x += nx * overlap * 0.5
-        b.y += ny * overlap * 0.5
+        const aFollowing = s.mouseHeld && s.rollBallId === a.id && s.gripBallId === a.id
+        const bFollowing = s.mouseHeld && s.rollBallId === b.id && s.gripBallId === b.id
+        if (aFollowing && !bFollowing) {
+          b.x += nx * overlap
+          b.y += ny * overlap
+          b.vx += nx * 36
+          b.vy += ny * 36
+        } else if (bFollowing && !aFollowing) {
+          a.x -= nx * overlap
+          a.y -= ny * overlap
+          a.vx -= nx * 36
+          a.vy -= ny * 36
+        } else {
+          a.x -= nx * overlap * 0.5
+          a.y -= ny * overlap * 0.5
+          b.x += nx * overlap * 0.5
+          b.y += ny * overlap * 0.5
+        }
         const av = a.vx * nx + a.vy * ny
         const bv = b.vx * nx + b.vy * ny
         if (av > bv) {
