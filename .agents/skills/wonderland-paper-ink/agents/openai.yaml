@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wonderland Paper & Ink"
+  short_description: "Match Wonderland scenes, adult Alice designs and V6 sprites"
+  default_prompt: "Use $wonderland-paper-ink. For a scene, design the narrative, ownership of objects, palette, staging and acting before rendering. Use opaque cel planes, structural marks and the surface guide for environments."
