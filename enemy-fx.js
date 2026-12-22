@@ -158,7 +158,7 @@ export function drawHazards(ctx, s, alpha = 1) {
       ctx.fill(ring(x, y, h.r * 0.52))
     } else if (h.kind === 'impact') {
       const fade = h.time / h.duration
-      stroke(ctx, ring(h.x, h.y, h.r * (1 - 0.35 * fade)), `rgba(235,129,43,${fade})`, 1 + 3 * fade)
+      stroke(ctx, ring(h.x, h.y, h.r * (1 - 0.35 * fade)), `rgba(${h.rgb || '235,129,43'},${fade})`, 1 + 3 * fade)
     }
   }
   ctx.restore()

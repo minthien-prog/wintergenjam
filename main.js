@@ -2,6 +2,8 @@ import { ROOM_LAYOUTS } from './rooms.js'
 import { ballContact, drawCandle, loadCandle, makeThrow, playerPose, throwKind } from './candle.js'
 import { UPGRADES } from './upgrades.js'
 import { createRandomSeed, createSeededRandom, shuffleWithRng } from './random.js'
+import { drawEnemyWarnings, drawHazards } from './enemy-fx.js'
+import { drawBossBar, drawEnemyFallback, hurtEnemy as applyEnemyHit, spawnWaveEnemies, updateEnemies as stepEnemies, updateHazards } from './enemy-ai.js'
 
 const canvas = document.querySelector('#game')
 const ctx = canvas.getContext('2d')
@@ -68,7 +70,7 @@ function reset(seedOverride = null) {
   const weather = WEATHER_RULES[Math.floor(rng() * WEATHER_RULES.length)]
   s = {
     p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 0, faceY: 1, walking: false, poseMs: 0 },
-    balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [], pendingThrow: null,
+    balls: [], nextBallId: 1, enemies: [], hazards: [], seenEnemies: new Set(), walls: [], snowMarks: [], pendingThrow: null,
     mouseHeld: false, rollSpawned: false, rollBlocked: false, rollBallId: null, rollPointerId: null,
     cursorX: W / 2, cursorY: H / 2,
     gripBallId: null, gripNx: 1, gripNy: 0, gripGapTime: 0,
@@ -194,6 +196,7 @@ function setRoom(index) {
   s.balls = []
   s.nextBallId = 1
   s.enemies = []
+  s.hazards = []
   s.snowMarks = []
   const layout = ROOM_LAYOUTS[index % ROOM_LAYOUTS.length]
   s.room = index % ROOM_LAYOUTS.length
@@ -296,89 +299,38 @@ function enemySpot(r) {
   return findOpenSpot(W / 2, H / 2, r, s.p, 160)
 }
 
+function damagePlayer(nx, ny, knockback = 24) {
+  if (s.p.inv > 0 || s.mode !== 'play') return
+  s.p.hp--
+  s.p.inv = 1.2
+  s.p.x += nx * knockback
+  s.p.y += ny * knockback
+  resolveCircleWalls(s.p, PLAYER_RADIUS)
+  resolveArenaBounds(s.p, PLAYER_RADIUS)
+  if (s.p.hp <= 0) {
+    finish('lost', 'Your flame went out', 'The cold caught up. Keep moving, and watch for enemy attack windups.', 'Play again')
+  }
+}
+
+const enemyEnv = {
+  W,
+  H,
+  playerRadius: PLAYER_RADIUS,
+  openSpot,
+  findOpenSpot,
+  enemySpot,
+  circleHitsWall,
+  resolveCircleWalls,
+  resolveArenaBounds,
+  lineClear,
+  damagePlayer
+}
+
 function spawn() {
-  const enemyCount = Math.min(10, 2 + Math.floor((s.wave - 1) / 2))
-  for (let i = 0; i < enemyCount; i++) {
-    const r = 15 + Math.min(6, Math.floor((s.wave - 1) / 3))
-    const spot = enemySpot(r)
-    s.enemies.push({
-      x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y,
-      hp: 2 + Math.floor((s.wave - 1) / 7), r,
-      speed: (27 + s.wave * 2.3) * s.weather.enemySpeedMultiplier, stun: 0, hitCooldown: 0,
-      attackCooldown: 0.45 + i * 0.12, attackWindup: 0,
-      attackTarget: null, vx: 0, vy: 0, flash: 0
-    })
+  const featured = spawnWaveEnemies(s, enemyEnv)
+  if (featured) {
+    hint.textContent = `${featured.spec.name} (${featured.spec.role}) · ${featured.spec.tip}`
   }
-}
-
-function enemyPath(from, to, r) {
-  const step = 24
-  const cols = Math.floor((W - 2 * r - 6) / step) + 1
-  const rows = Math.floor((H - 2 * r - 6) / step) + 1
-  const points = []
-  const valid = new Uint8Array(cols * rows)
-  const parent = new Int32Array(cols * rows).fill(-1)
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < cols; col++) {
-      const i = row * cols + col
-      const x = r + 3 + col * step
-      const y = r + 3 + row * step
-      points[i] = { x, y }
-      valid[i] = openSpot(x, y, r) ? 1 : 0
-    }
-  }
-  const nearest = p => {
-    let best = -1
-    let dist = Infinity
-    for (let i = 0; i < points.length; i++) {
-      if (!valid[i]) continue
-      const q = points[i]
-      const d = (q.x - p.x) ** 2 + (q.y - p.y) ** 2
-      if (d < dist) { dist = d; best = i }
-    }
-    return best
-  }
-  const start = nearest(from)
-  const goal = nearest(to)
-  if (start < 0 || goal < 0 || start === goal) return []
-  const queue = [start]
-  let head = 0
-  parent[start] = start
-  for (; head < queue.length && parent[goal] < 0; head++) {
-    const i = queue[head]
-    const x = i % cols
-    const y = (i / cols) | 0
-    for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
-      if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue
-      const j = ny * cols + nx
-      if (!valid[j] || parent[j] >= 0) continue
-      parent[j] = i
-      queue.push(j)
-    }
-  }
-  if (parent[goal] < 0) return []
-  const path = []
-  for (let i = goal; i !== start; i = parent[i]) path.push(points[i])
-  return path.reverse()
-}
-
-function moveEnemy(e, dt, target) {
-  e.pathTimer = (e.pathTimer || 0) - dt
-  if (!e.path || e.pathTimer <= 0 || Math.hypot(e.path.at(-1)?.x - target.x, e.path.at(-1)?.y - target.y) > 40) {
-    e.path = enemyPath(e, target, e.r)
-    e.pathTimer = 0.4
-  }
-  const step = e.speed * dt
-  while (e.path?.length && Math.hypot(e.path[0].x - e.x, e.path[0].y - e.y) < Math.max(2, step)) e.path.shift()
-  const next = e.path?.[0] || target
-  const dx = next.x - e.x
-  const dy = next.y - e.y
-  const d = Math.hypot(dx, dy) || 1
-  const travel = Math.min(step, d)
-  const x = e.x + dx / d * travel
-  const y = e.y + dy / d * travel
-  if (openSpot(x, y, e.r)) { e.x = x; e.y = y } else e.pathTimer = 0
-  resolveArenaBounds(e, e.r)
 }
 
 function lineClear(ax, ay, bx, by) {
@@ -403,76 +355,6 @@ function ballPathClear(ax, ay, bx, by, radius) {
     if (s.walls.some(w => circleHitsWall(x, y, radius, w))) return false
   }
   return true
-}
-
-function enemyTarget() {
-  return { kind: 'player', id: 0, x: s.p.x, y: s.p.y, r: PLAYER_RADIUS }
-}
-
-function findEnemyTarget(ref) {
-  if (ref?.kind !== 'player') return null
-  return { kind: 'player', id: 0, x: s.p.x, y: s.p.y, r: PLAYER_RADIUS }
-}
-
-function performEnemyAttack(e) {
-  const target = findEnemyTarget(e.attackTarget)
-  e.attackTarget = null
-  e.attackCooldown = 1.25
-  if (!target) return
-  const dx = target.x - e.x
-  const dy = target.y - e.y
-  const dist = Math.hypot(dx, dy) || 1
-  if (dist > e.r + target.r + 52 || !lineClear(e.x, e.y, target.x, target.y)) return
-  const nx = dx / dist
-  const ny = dy / dist
-  if (target.kind === 'player') {
-    if (s.p.inv > 0) return
-    s.p.hp--
-    s.p.inv = 1.2
-    s.p.x += nx * 24
-    s.p.y += ny * 24
-    resolveCircleWalls(s.p, PLAYER_RADIUS)
-    resolveArenaBounds(s.p, PLAYER_RADIUS)
-    if (s.p.hp <= 0) {
-      finish('lost', 'Your flame went out', 'The cold caught up. Keep moving, and watch for enemy attack windups.', 'Play again')
-    }
-  }
-}
-
-function updateEnemies(dt) {
-  for (let i = s.enemies.length - 1; i >= 0; i--) {
-    const e = s.enemies[i]
-    e.attackCooldown = Math.max(0, e.attackCooldown - dt)
-    e.flash = Math.max(0, e.flash - dt)
-    e.hitCooldown = Math.max(0, e.hitCooldown - dt)
-    if (e.stun > 0) {
-      e.stun = Math.max(0, e.stun - dt)
-      e.attackWindup = 0
-      e.attackTarget = null
-      e.x += e.vx * dt
-      e.y += e.vy * dt
-      const drag = Math.pow(0.12, dt)
-      e.vx *= drag
-      e.vy *= drag
-      resolveCircleWalls(e, e.r, 0.22)
-      resolveArenaBounds(e, e.r, 0.12)
-      continue
-    }
-    if (e.attackWindup > 0) {
-      e.attackWindup -= dt
-      if (e.attackWindup <= 0) performEnemyAttack(e)
-      continue
-    }
-    const target = enemyTarget()
-    const d = Math.hypot(target.x - e.x, target.y - e.y)
-    const attackRange = e.r + target.r + 48
-    if (d <= attackRange && e.attackCooldown <= 0 && lineClear(e.x, e.y, target.x, target.y)) {
-      e.attackTarget = { kind: target.kind, id: target.id }
-      e.attackWindup = 0.48
-      continue
-    }
-    moveEnemy(e, dt, target)
-  }
 }
 
 function begin() {
@@ -544,8 +426,8 @@ function chooseUpgrade(index) {
   setRoom(s.roomOrder[s.wave - 1])
   s.mode = 'play'
   overlay.hidden = true
-  spawn()
   hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
+  spawn()
   hud()
 }
 
@@ -726,35 +608,6 @@ function approach(value, target, maxStep) {
   return Math.max(target, value - maxStep)
 }
 
-function hurtEnemy(e, b, speed) {
-  s.ballHits++
-  const damage = Math.max(1, 1 + Math.floor(Math.max(0, b.size - 10) / 15) + Math.floor(Math.max(0, speed - 150) / 160) + s.damage)
-  e.hp -= damage
-  e.flash = 0.16
-  e.hitCooldown = 0.48
-  const dx = e.x - b.x
-  const dy = e.y - b.y
-  const d = Math.hypot(dx, dy)
-  const ballSpeed = Math.hypot(b.vx, b.vy)
-  const nx = d > 0.001 ? dx / d : ballSpeed > 0.001 ? b.vx / ballSpeed : s.p.faceX
-  const ny = d > 0.001 ? dy / d : ballSpeed > 0.001 ? b.vy / ballSpeed : s.p.faceY
-  const shove = (95 + speed * 0.5 + b.size * 3) * s.knockbackMultiplier
-  e.vx += nx * shove
-  e.vy += ny * shove
-  e.stun = 0.42 + s.stunBonus
-  e.attackWindup = 0
-  e.attackTarget = null
-  e.path = null
-  const overlap = e.r + b.size - d + 2
-  if (overlap > 0) { e.x += nx * overlap; e.y += ny * overlap }
-  resolveCircleWalls(e, e.r, 0.3)
-  resolveArenaBounds(e, e.r, 0.1)
-  if (e.hp <= 0) {
-    s.enemies = s.enemies.filter(enemy => enemy !== e)
-    s.kills++
-  }
-}
-
 function removeBall(b) {
   if (s.pendingThrow?.ballId === b.id) s.pendingThrow = null
   if (s.gripBallId === b.id) {
@@ -924,8 +777,16 @@ function updateBalls(dt, pushing) {
     for (const e of [...s.enemies]) {
       const d = Math.hypot(b.x - e.x, b.y - e.y)
       if (d < b.size + e.r) {
-        hurtEnemy(e, b, speed)
-        breakSet.add(b)
+        const hit = applyEnemyHit(s, e, b, speed, enemyEnv)
+        if (hit.blocked) {
+          if (s.gripBallId === b.id) {
+            s.gripBallId = null
+            s.gripGapTime = 0
+          }
+          if (s.rollBallId === b.id) s.rollBallId = null
+        } else {
+          breakSet.add(b)
+        }
         break
       }
     }
@@ -1074,13 +935,16 @@ function update(dt) {
   }
   p.inv = Math.max(0, p.inv - dt)
 
-  updateEnemies(dt)
+  stepEnemies(s, dt, enemyEnv)
+  if (s.mode !== 'play') return
+  updateHazards(s, dt, enemyEnv)
   if (s.mode !== 'play') return
   updateBalls(dt, s.mouseHeld)
   if (s.pendingThrow && s.pendingThrow.elapsed >= s.pendingThrow.releaseMs) {
     releaseProjectile(s.pendingThrow)
   }
   if (!s.enemies.length) {
+    s.hazards = []
     if (s.wave >= TOTAL_WAVES) {
       finish('won', 'Your flame still burns!', `All ${TOTAL_WAVES} waves cleared! Seed ${seedLabel()} · ${s.kills} enemies down · ${Math.round(s.rollDistance)} px rolled · ${s.shotsFired} throws · ${s.ballHits} hits.`, 'Play again')
     } else {
@@ -1152,6 +1016,10 @@ function drawBall(b, position) {
   ctx.restore()
 }
 
+function drawEnemy(ctx, e, pos, alpha) {
+  drawEnemyFallback(ctx, e, pos, alpha)
+}
+
 function draw(alpha = 1) {
   ctx.clearRect(0, 0, W, H)
   ctx.fillStyle = '#e0f0f5'
@@ -1174,30 +1042,10 @@ function draw(alpha = 1) {
     ctx.fillStyle = '#d8eef2'
     ctx.fillRect(w.x + 2, w.y + 2, Math.max(0, w.w - 4), Math.min(4, w.h - 4))
   }
+  drawEnemyWarnings(ctx, s)
   for (const e of s.enemies) {
     const enemyPosition = renderPosition(e, alpha)
-    if (e.attackWindup > 0) {
-      const target = findEnemyTarget(e.attackTarget)
-      if (target) {
-        ctx.strokeStyle = '#efb45f'
-        ctx.lineWidth = 2
-        ctx.beginPath()
-        ctx.moveTo(enemyPosition.x, enemyPosition.y)
-        ctx.lineTo(target.x, target.y)
-        ctx.stroke()
-        ctx.strokeStyle = '#ffd98e'
-        ctx.beginPath()
-        ctx.arc(target.x, target.y, target.r + 9 + Math.sin(e.attackWindup * 24) * 2, 0, Math.PI * 2)
-        ctx.stroke()
-      }
-    }
-    ctx.fillStyle = e.flash > 0 ? '#fff' : '#985d67'
-    ctx.beginPath()
-    ctx.arc(enemyPosition.x, enemyPosition.y, e.r, 0, Math.PI * 2)
-    ctx.fill()
-    ctx.fillStyle = '#fff'
-    ctx.fillRect(enemyPosition.x - 6, enemyPosition.y - 3, 3, 3)
-    ctx.fillRect(enemyPosition.x + 3, enemyPosition.y - 3, 3, 3)
+    drawEnemy(ctx, e, enemyPosition, alpha)
   }
   const p = s.p
   const playerPosition = renderPosition(p, alpha)
@@ -1229,6 +1077,8 @@ function draw(alpha = 1) {
   }
   drawCandle(ctx, pose, playerPosition, p.inv > 0)
   for (const [ball, position] of foreground) drawBall(ball, position)
+  drawHazards(ctx, s, alpha)
+  drawBossBar(ctx, s, W, H)
 }
 
 function frame(t) {
