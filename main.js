@@ -353,6 +353,18 @@ function lineClear(ax, ay, bx, by) {
   return true
 }
 
+function ballPathClear(ax, ay, bx, by, radius) {
+  const distance = Math.hypot(bx - ax, by - ay)
+  const steps = Math.max(1, Math.ceil(distance / 3))
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps
+    const x = ax + (bx - ax) * t
+    const y = ay + (by - ay) * t
+    if (s.walls.some(w => circleHitsWall(x, y, radius, w))) return false
+  }
+  return true
+}
+
 function enemyTarget(e) {
   const targets = [{ kind: 'player', id: 0, x: s.p.x, y: s.p.y, r: PLAYER_RADIUS }]
   for (const b of s.balls) targets.push({ kind: 'ball', id: b.id, x: b.x, y: b.y, r: b.size })
@@ -675,7 +687,7 @@ function updateBalls(dt, pushing) {
       }
       resolveCircleWalls(target, b.size)
       resolveArenaBounds(target, b.size)
-      if (!lineClear(oldX, oldY, target.x, target.y)) {
+      if (!ballPathClear(oldX, oldY, target.x, target.y, b.size)) {
         s.gripNx = previousNx
         s.gripNy = previousNy
         target.x = oldX
