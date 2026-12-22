@@ -40,6 +40,7 @@ function reset() {
   s = {
     p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 1, faceY: 0 },
     balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [], shiftSpawned: false,
+    gripBallId: null, gripNx: 1, gripNy: 0, gripGapTime: 0,
     room: 0, roomName: '', wave: 1, kills: 0, mode: 'title',
     upgraded: false, damage: 0
   }
@@ -48,9 +49,9 @@ function reset() {
   setRoom(0)
   overlay.hidden = false
   document.querySelector('#title').textContent = 'Roll it. Ram them.'
-  document.querySelector('#message').textContent = 'Move while holding Shift on fresh snow to roll up one tiny ball beneath your feet. Release and hold Shift again to make another (up to five). Keep pushing to grow it, then press Space beside it to punch-launch. Enemies attack you and your balls; packed snow slowly returns.'
+  document.querySelector('#message').textContent = 'Move while holding Shift on fresh snow to roll up one tiny ball beneath your feet. Release and hold Shift again to make another (up to five). Stay close and keep moving to grip, steer, and grow a ball; release Shift to let it coast. Press Space beside a ball to punch-launch it. Enemies attack you and your balls; packed snow slowly returns.'
   document.querySelector('#start').textContent = 'Start run'
-  hint.textContent = `${s.roomName} · move + Shift to roll · Space punch`
+  hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
   hud()
 }
 
@@ -134,6 +135,10 @@ function spawnBall() {
     hp: 3, maxHp: 3, vx: 0, vy: 0, rotation: 0,
     punched: false, rolling: false, hitCooldown: 0
   })
+  s.gripBallId = s.nextBallId - 1
+  s.gripNx = p.faceX
+  s.gripNy = p.faceY
+  s.gripGapTime = 0
   hud()
   return true
 }
@@ -165,6 +170,8 @@ function setRoom(index) {
     relocatedBalls.push(b)
   }
   s.balls = relocatedBalls
+  s.gripBallId = null
+  s.gripGapTime = 0
   s.snowMarks = []
 }
 
@@ -428,7 +435,7 @@ function begin() {
   if (s.mode !== 'title') return
   s.mode = 'play'
   overlay.hidden = true
-  hint.textContent = `${s.roomName} · move + Shift to roll · Space punch`
+  hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
   spawn()
 }
 
@@ -466,7 +473,7 @@ function chooseUpgrade(apply) {
   s.upgraded = true
   overlay.hidden = true
   spawn()
-  hint.textContent = `${s.roomName} · move + Shift to roll · Space punch`
+  hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
   hud()
 }
 
@@ -479,6 +486,10 @@ function punchBall() {
   const dy = b.y - s.p.y
   const d = Math.hypot(dx, dy) || 1
   const speed = Math.max(210, 420 - b.size * 3.2)
+  if (s.gripBallId === b.id) {
+    s.gripBallId = null
+    s.gripGapTime = 0
+  }
   b.punched = true
   b.rolling = false
   b.vx = dx / d * speed
@@ -556,11 +567,36 @@ function hurtEnemy(e, b, speed) {
 }
 
 function removeBall(b) {
+  if (s.gripBallId === b.id) {
+    s.gripBallId = null
+    s.gripGapTime = 0
+  }
   s.balls = s.balls.filter(ball => ball !== b)
 }
 
-function updateBalls(dt, playerMoveX, playerMoveY, pushing) {
+function updateBalls(dt, pushing) {
   const breakSet = new Set()
+  if (!pushing) {
+    s.gripBallId = null
+    s.gripGapTime = 0
+  } else if (!s.balls.some(b => b.id === s.gripBallId && !b.punched)) {
+    s.gripBallId = null
+    s.gripGapTime = 0
+  }
+  if (pushing && s.gripBallId == null) {
+    const nearby = s.balls
+      .filter(b => !b.punched && lineClear(s.p.x, s.p.y, b.x, b.y) &&
+        Math.hypot(b.x - s.p.x, b.y - s.p.y) <= PLAYER_RADIUS + b.size + 4)
+      .sort((a, b) => Math.hypot(a.x - s.p.x, a.y - s.p.y) - Math.hypot(b.x - s.p.x, b.y - s.p.y))[0]
+    if (nearby) {
+      s.gripBallId = nearby.id
+      s.gripGapTime = 0
+      const d = Math.hypot(nearby.x - s.p.x, nearby.y - s.p.y) || 1
+      s.gripNx = (nearby.x - s.p.x) / d
+      s.gripNy = (nearby.y - s.p.y) / d
+      hint.textContent = `${s.roomName} · grip engaged · stay close to steer · release Shift to coast`
+    }
+  }
   for (const b of s.balls) {
     b.rolling = false
     b.hitCooldown = Math.max(0, b.hitCooldown - dt)
@@ -589,6 +625,11 @@ function updateBalls(dt, playerMoveX, playerMoveY, pushing) {
     const nx = dist > 0.001 ? dx / dist : s.p.faceX
     const ny = dist > 0.001 ? dy / dist : s.p.faceY
     const minDist = PLAYER_RADIUS + b.size
+    const gripped = pushing && s.gripBallId === b.id
+    if (gripped && !lineClear(s.p.x, s.p.y, b.x, b.y)) {
+      s.gripBallId = null
+      s.gripGapTime = 0
+    }
     if (dist < minDist) {
       if (b.punched) {
         breakSet.add(b)
@@ -599,22 +640,46 @@ function updateBalls(dt, playerMoveX, playerMoveY, pushing) {
       s.p.y = Math.max(PLAYER_RADIUS, Math.min(H - PLAYER_RADIUS, s.p.y - ny * overlap))
       resolveCircleWalls(s.p, PLAYER_RADIUS)
       resolveArenaBounds(s.p, PLAYER_RADIUS)
-      const speedToward = dt > 0 ? Math.max(0, (playerMoveX * nx + playerMoveY * ny) / dt) : 0
-      if (pushing && speedToward > 8) {
-        const along = b.vx * nx + b.vy * ny
+    }
+    if (gripped && s.gripBallId === b.id) {
+      const gap = Math.max(0, dist - minDist)
+      if (gap <= 8) {
+        const correction = Math.min(gap, 70 * dt)
+        s.p.x += nx * correction
+        s.p.y += ny * correction
+        resolveCircleWalls(s.p, PLAYER_RADIUS)
+        resolveArenaBounds(s.p, PLAYER_RADIUS)
+        s.gripGapTime = 0
+      } else {
+        s.gripGapTime += dt
+        if (s.gripGapTime > 0.12) {
+          s.gripBallId = null
+          s.gripGapTime = 0
+          hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
+        }
+      }
+      const normalBlend = 1 - Math.exp(-16 * dt)
+      const smoothX = s.gripNx + (nx - s.gripNx) * normalBlend
+      const smoothY = s.gripNy + (ny - s.gripNy) * normalBlend
+      const smoothLength = Math.hypot(smoothX, smoothY) || 1
+      s.gripNx = smoothX / smoothLength
+      s.gripNy = smoothY / smoothLength
+      const speedToward = Math.max(0, s.p.vx * s.gripNx + s.p.vy * s.gripNy)
+      if (s.gripBallId === b.id && speedToward > 8) {
+        const along = b.vx * s.gripNx + b.vy * s.gripNy
         const weight = Math.sqrt(5 / Math.max(5, b.size))
         const targetSpeed = Math.min(142, speedToward * 0.82) * weight
-        const response = 1 - Math.exp(-9 * dt)
+        const response = 1 - Math.exp(-12 * dt)
         const push = (targetSpeed - along) * response
-        b.vx += nx * push
-        b.vy += ny * push
+        b.vx += s.gripNx * push
+        b.vy += s.gripNy * push
         b.rolling = true
-      } else if (!pushing) {
-        const intoBall = s.p.vx * nx + s.p.vy * ny
-        if (intoBall > 0) {
-          s.p.vx -= nx * intoBall
-          s.p.vy -= ny * intoBall
-        }
+      }
+    } else if (dist < minDist) {
+      const intoBall = s.p.vx * nx + s.p.vy * ny
+      if (intoBall > 0) {
+        s.p.vx -= nx * intoBall
+        s.p.vy -= ny * intoBall
       }
     }
 
@@ -714,7 +779,7 @@ function update(dt) {
 
   updateEnemies(dt)
   if (s.mode !== 'play') return
-  updateBalls(dt, p.x - oldX, p.y - oldY, keys.has('shift'))
+  updateBalls(dt, keys.has('shift'))
   if (!s.enemies.length) {
     if (s.wave >= 3) finish('won', 'Snowman survives!', 'Three waves down. Your snowballs did the job.', 'Play again')
     else finish('upgrade', 'Wave clear', 'Choose a modifier: Packed Snow (more damage) or Cold Core (+2 heat).', 'Choose modifier')
@@ -751,6 +816,13 @@ function drawBall(b, alpha = 1) {
   ctx.save()
   ctx.translate(x, y)
   ctx.rotate(b.rotation)
+  if (s.gripBallId === b.id && keys.has('shift')) {
+    ctx.strokeStyle = 'rgba(46, 130, 157, .55)'
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    ctx.arc(0, 0, r + 3, 0, Math.PI * 2)
+    ctx.stroke()
+  }
   const shine = ctx.createRadialGradient(-r * 0.34, -r * 0.4, r * 0.08, 0, 0, r * 1.18)
   shine.addColorStop(0, '#ffffff')
   shine.addColorStop(0.58, '#d9f3fc')
@@ -875,7 +947,11 @@ window.addEventListener('keydown', e => {
   if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault()
   const freshPress = !keys.has(k)
   keys.add(k)
-  if (k === 'shift' && freshPress && s.mode === 'play') s.shiftSpawned = false
+  if (k === 'shift' && freshPress && s.mode === 'play') {
+    s.shiftSpawned = false
+    s.gripBallId = null
+    s.gripGapTime = 0
+  }
   if (k === ' ' && freshPress && s.mode === 'play') punchBall()
   if (k === 'enter' && s.mode === 'title') begin()
   if (k === 'r' && s.mode !== 'play') reset()
@@ -885,11 +961,18 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => {
   const k = e.key.toLowerCase()
   keys.delete(k)
-  if (k === 'shift') s.shiftSpawned = false
+  if (k === 'shift') {
+    s.shiftSpawned = false
+    s.gripBallId = null
+    s.gripGapTime = 0
+    hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
+  }
 })
 window.addEventListener('blur', () => {
   keys.clear()
   s.shiftSpawned = false
+  s.gripBallId = null
+  s.gripGapTime = 0
 })
 reset()
 requestAnimationFrame(frame)
