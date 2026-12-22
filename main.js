@@ -9,9 +9,18 @@ const sizeUI = document.querySelector('#size')
 const W = 960
 const H = 540
 const PLAYER_RADIUS = 15
-const SNOW_TILE = 48
 const MAX_BALLS = 5
 const MAX_BALL_SIZE = 50
+const PLAYER_MAX_SPEED = 176
+const PLAYER_ACCEL = 980
+const PLAYER_BRAKE = 1450
+const FIXED_STEP = 1 / 60
+const MAX_STEPS_PER_FRAME = 5
+const SNOW_SPECKS = Array.from({ length: 150 }, (_, i) => ({
+  x: (i * 167.37 + 83) % W,
+  y: (i * 293.71 + 41) % H,
+  r: 0.8 + (i % 4) * 0.38
+}))
 canvas.width = W
 canvas.height = H
 
@@ -23,31 +32,26 @@ const ROOM_LAYOUTS = [
 
 let keys = new Set()
 let last = 0
+let accumulator = 0
+let renderAlpha = 1
 let s
 
 function reset() {
   s = {
-    p: { x: W / 2, y: H / 2, hp: 5, inv: 0, faceX: 1, faceY: 0 },
-    balls: [], nextBallId: 1, enemies: [], walls: [], snow: [],
+    p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 1, faceY: 0 },
+    balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [], shiftSpawned: false,
     room: 0, roomName: '', wave: 1, kills: 0, mode: 'title',
     upgraded: false, damage: 0
   }
-  makeSnowGrid()
+  keys.clear()
+  accumulator = 0
   setRoom(0)
-  spawnBall()
   overlay.hidden = false
   document.querySelector('#title').textContent = 'Roll it. Ram them.'
-  document.querySelector('#message').textContent = 'Press Shift away from other balls to start another (up to five). Hold Shift while pushing to roll and grow a ball over fresh snow. Press Space beside it to punch-launch it. Larger balls hit harder but launch slower. Enemies attack you and can damage balls. Used snow regrows.'
+  document.querySelector('#message').textContent = 'Move while holding Shift on fresh snow to roll up one tiny ball beneath your feet. Release and hold Shift again to make another (up to five). Keep pushing to grow it, then press Space beside it to punch-launch. Enemies attack you and your balls; packed snow slowly returns.'
   document.querySelector('#start').textContent = 'Start run'
-  hint.textContent = `${s.roomName} · Shift roll · Space punch`
+  hint.textContent = `${s.roomName} · move + Shift to roll · Space punch`
   hud()
-}
-
-function makeSnowGrid() {
-  s.snow = []
-  for (let y = 0; y < H; y += SNOW_TILE) {
-    for (let x = 0; x < W; x += SNOW_TILE) s.snow.push({ x, y, charge: 1, delay: 0 })
-  }
 }
 
 function circleHitsWall(x, y, r, w) {
@@ -106,14 +110,27 @@ function spawnBall() {
     hint.textContent = `You can roll up to ${MAX_BALLS} balls at once`
     return false
   }
-  const r = 10
-  const spot = findBallSpot(s.p.x + s.p.faceX * 58, s.p.y + s.p.faceY * 58, r)
+  const r = 5
+  const p = s.p
+  const sideX = -p.faceY
+  const sideY = p.faceX
+  const reach = PLAYER_RADIUS + r - 0.7
+  const offsets = [0, 5, -5, 10, -10, 15, -15, 20, -20]
+  let spot = null
+  for (const offset of offsets) {
+    const x = p.x + p.faceX * reach + sideX * offset
+    const y = p.y + p.faceY * reach + sideY * offset
+    const clear = openSpot(x, y, r) &&
+      s.enemies.every(e => Math.hypot(x - e.x, y - e.y) >= r + e.r + 2) &&
+      s.balls.every(b => Math.hypot(x - b.x, y - b.y) >= r + b.size + 2)
+    if (clear) { spot = { x, y }; break }
+  }
   if (!spot) {
-    hint.textContent = 'No clear snowball space nearby'
+    hint.textContent = 'No room underfoot for a snowball'
     return false
   }
   s.balls.push({
-    id: s.nextBallId++, x: spot.x, y: spot.y, size: r,
+    id: s.nextBallId++, x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y, size: r,
     hp: 3, maxHp: 3, vx: 0, vy: 0, rotation: 0,
     punched: false, rolling: false, hitCooldown: 0
   })
@@ -130,19 +147,25 @@ function setRoom(index) {
   const playerSpot = findOpenSpot(s.p.x, s.p.y, PLAYER_RADIUS)
   s.p.x = playerSpot.x
   s.p.y = playerSpot.y
+  s.p.prevX = s.p.x
+  s.p.prevY = s.p.y
+  s.p.vx = 0
+  s.p.vy = 0
   const relocatedBalls = []
   for (const b of s.balls) {
     const spot = findBallSpot(b.x, b.y, b.size, b)
     if (!spot) continue
     b.x = spot.x
     b.y = spot.y
+    b.prevX = spot.x
+    b.prevY = spot.y
     b.vx = 0
     b.vy = 0
     b.punched = false
     relocatedBalls.push(b)
   }
   s.balls = relocatedBalls
-  makeSnowGrid()
+  s.snowMarks = []
 }
 
 function resolveCircleWalls(body, r, bounce = 0) {
@@ -174,6 +197,23 @@ function resolveCircleWalls(body, r, bounce = 0) {
         }
       }
     }
+  }
+}
+
+function resolveArenaBounds(body, r, bounce = 0) {
+  if (body.x < r) {
+    body.x = r
+    if ('vx' in body && body.vx < 0) body.vx = -body.vx * bounce
+  } else if (body.x > W - r) {
+    body.x = W - r
+    if ('vx' in body && body.vx > 0) body.vx = -body.vx * bounce
+  }
+  if (body.y < r) {
+    body.y = r
+    if ('vy' in body && body.vy < 0) body.vy = -body.vy * bounce
+  } else if (body.y > H - r) {
+    body.y = H - r
+    if ('vy' in body && body.vy > 0) body.vy = -body.vy * bounce
   }
 }
 
@@ -212,13 +252,12 @@ function spawn() {
     const r = 15 + Math.min(s.wave, 5)
     const spot = enemySpot(r)
     s.enemies.push({
-      x: spot.x, y: spot.y, hp: s.wave > 2 ? 3 : 2, r,
+      x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y, hp: s.wave > 2 ? 3 : 2, r,
       speed: 27 + s.wave * 4, stun: 0, hitCooldown: 0,
       attackCooldown: 0.45 + i * 0.12, attackWindup: 0,
       attackTarget: null, vx: 0, vy: 0, flash: 0
     })
   }
-  if (!s.balls.length) spawnBall()
 }
 
 function enemyPath(from, to, r) {
@@ -288,6 +327,7 @@ function moveEnemy(e, dt, target) {
   const x = e.x + dx / d * travel
   const y = e.y + dy / d * travel
   if (openSpot(x, y, e.r)) { e.x = x; e.y = y } else e.pathTimer = 0
+  resolveArenaBounds(e, e.r)
 }
 
 function lineClear(ax, ay, bx, by) {
@@ -334,6 +374,7 @@ function performEnemyAttack(e) {
     s.p.x += nx * 24
     s.p.y += ny * 24
     resolveCircleWalls(s.p, PLAYER_RADIUS)
+    resolveArenaBounds(s.p, PLAYER_RADIUS)
     if (s.p.hp <= 0) {
       finish('lost', 'Snowman melted', 'The cold caught up. Keep moving, and watch for enemy attack windups.', 'Play again')
     }
@@ -363,6 +404,7 @@ function updateEnemies(dt) {
       e.vx *= drag
       e.vy *= drag
       resolveCircleWalls(e, e.r, 0.22)
+      resolveArenaBounds(e, e.r, 0.12)
       continue
     }
     if (e.attackWindup > 0) {
@@ -386,7 +428,7 @@ function begin() {
   if (s.mode !== 'title') return
   s.mode = 'play'
   overlay.hidden = true
-  hint.textContent = `${s.roomName} · Shift roll · Space punch`
+  hint.textContent = `${s.roomName} · move + Shift to roll · Space punch`
   spawn()
 }
 
@@ -424,7 +466,7 @@ function chooseUpgrade(apply) {
   s.upgraded = true
   overlay.hidden = true
   spawn()
-  hint.textContent = `${s.roomName} · Shift roll · Space punch`
+  hint.textContent = `${s.roomName} · move + Shift to roll · Space punch`
   hud()
 }
 
@@ -443,25 +485,47 @@ function punchBall() {
   b.vy = dy / d * speed
 }
 
-function updateSnow(dt) {
-  for (const cell of s.snow) {
-    if (cell.delay > 0) cell.delay = Math.max(0, cell.delay - dt)
-    else cell.charge = Math.min(1, cell.charge + 0.24 * dt)
+function snowAt(x, y) {
+  let packed = 0
+  for (const mark of s.snowMarks) {
+    const distance = Math.hypot(x - mark.x, y - mark.y)
+    if (distance >= mark.radius) continue
+    const falloff = 1 - distance / mark.radius
+    packed += mark.depth * falloff * falloff
+    if (packed >= 0.98) return 0.02
   }
+  return Math.max(0, 1 - packed)
 }
 
-function useSnow(b, distance) {
+function updateSnow(dt) {
+  for (const mark of s.snowMarks) {
+    if (mark.delay > 0) mark.delay = Math.max(0, mark.delay - dt)
+    else mark.depth = Math.max(0, mark.depth - 0.18 * dt)
+  }
+  s.snowMarks = s.snowMarks.filter(mark => mark.depth > 0.006)
+}
+
+function useSnow(b, fromX, fromY, toX, toY) {
+  const distance = Math.hypot(toX - fromX, toY - fromY)
   if (distance <= 0 || b.size >= MAX_BALL_SIZE) return
-  const x = Math.min(W - 1, Math.max(0, b.x))
-  const y = Math.min(H - 1, Math.max(0, b.y))
-  const col = Math.floor(x / SNOW_TILE)
-  const row = Math.floor(y / SNOW_TILE)
-  const cell = s.snow.find(c => c.x / SNOW_TILE === col && c.y / SNOW_TILE === row)
-  if (!cell || cell.charge <= 0) return
-  const used = Math.min(cell.charge, distance * 0.009)
-  cell.charge = Math.max(0, cell.charge - used)
-  cell.delay = 2.8
-  b.size = Math.min(MAX_BALL_SIZE, b.size + used * 4.8)
+  const samples = Math.max(1, Math.ceil(distance / 10))
+  const sampleDistance = distance / samples
+  for (let i = 1; i <= samples && b.size < MAX_BALL_SIZE; i++) {
+    const t = i / samples
+    const x = fromX + (toX - fromX) * t
+    const y = fromY + (toY - fromY) * t
+    const available = snowAt(x, y)
+    const used = Math.min(available, sampleDistance * 0.009)
+    if (used <= 0.001) continue
+    s.snowMarks.push({ x, y, radius: 34, depth: used, delay: 2.8 })
+    b.size = Math.min(MAX_BALL_SIZE, b.size + used * 4.8)
+  }
+  if (s.snowMarks.length > 1800) s.snowMarks.splice(0, s.snowMarks.length - 1800)
+}
+
+function approach(value, target, maxStep) {
+  if (value < target) return Math.min(target, value + maxStep)
+  return Math.max(target, value - maxStep)
 }
 
 function hurtEnemy(e, b, speed) {
@@ -484,6 +548,7 @@ function hurtEnemy(e, b, speed) {
   const overlap = e.r + b.size - d + 2
   if (overlap > 0) { e.x += nx * overlap; e.y += ny * overlap }
   resolveCircleWalls(e, e.r, 0.3)
+  resolveArenaBounds(e, e.r, 0.1)
   if (e.hp <= 0) {
     s.enemies = s.enemies.filter(enemy => enemy !== e)
     s.kills++
@@ -511,39 +576,57 @@ function updateBalls(dt, playerMoveX, playerMoveY, pushing) {
     }
     b.x = Math.max(b.size, Math.min(W - b.size, nextX))
     b.y = Math.max(b.size, Math.min(H - b.size, nextY))
+    if (!b.punched) {
+      if (nextX < b.size && b.vx < 0 || nextX > W - b.size && b.vx > 0) b.vx = 0
+      if (nextY < b.size && b.vy < 0 || nextY > H - b.size && b.vy > 0) b.vy = 0
+    }
     resolveCircleWalls(b, b.size, 0.08)
+    resolveArenaBounds(b, b.size, 0.04)
 
     const dx = b.x - s.p.x
     const dy = b.y - s.p.y
-    const dist = Math.hypot(dx, dy) || 1
+    const dist = Math.hypot(dx, dy)
+    const nx = dist > 0.001 ? dx / dist : s.p.faceX
+    const ny = dist > 0.001 ? dy / dist : s.p.faceY
     const minDist = PLAYER_RADIUS + b.size
     if (dist < minDist) {
       if (b.punched) {
         breakSet.add(b)
         continue
       }
-      const nx = dx / dist
-      const ny = dy / dist
       const overlap = minDist - dist
       s.p.x = Math.max(PLAYER_RADIUS, Math.min(W - PLAYER_RADIUS, s.p.x - nx * overlap))
       s.p.y = Math.max(PLAYER_RADIUS, Math.min(H - PLAYER_RADIUS, s.p.y - ny * overlap))
       resolveCircleWalls(s.p, PLAYER_RADIUS)
+      resolveArenaBounds(s.p, PLAYER_RADIUS)
       const speedToward = dt > 0 ? Math.max(0, (playerMoveX * nx + playerMoveY * ny) / dt) : 0
-      if (pushing && speedToward > 0) {
+      if (pushing && speedToward > 8) {
         const along = b.vx * nx + b.vy * ny
-        const impulse = Math.max(0, speedToward * 0.78 - along) * 0.78
-        b.vx += nx * impulse
-        b.vy += ny * impulse
+        const weight = Math.sqrt(5 / Math.max(5, b.size))
+        const targetSpeed = Math.min(142, speedToward * 0.82) * weight
+        const response = 1 - Math.exp(-9 * dt)
+        const push = (targetSpeed - along) * response
+        b.vx += nx * push
+        b.vy += ny * push
         b.rolling = true
+      } else if (!pushing) {
+        const intoBall = s.p.vx * nx + s.p.vy * ny
+        if (intoBall > 0) {
+          s.p.vx -= nx * intoBall
+          s.p.vy -= ny * intoBall
+        }
       }
     }
 
     const travel = Math.hypot(b.x - oldX, b.y - oldY)
     b.rotation += travel / Math.max(b.size, 1)
-    if (b.rolling) useSnow(b, travel)
-    const friction = Math.pow(b.punched ? 0.5 : 0.32, dt)
+    if (b.rolling) useSnow(b, oldX, oldY, b.x, b.y)
+    resolveCircleWalls(b, b.size, 0.04)
+    resolveArenaBounds(b, b.size, 0.02)
+    const friction = Math.pow(b.punched ? 0.24 : b.rolling ? 0.34 : 0.12, dt)
     b.vx *= friction
     b.vy *= friction
+    if (Math.hypot(b.vx, b.vy) < 3) { b.vx = 0; b.vy = 0 }
   }
 
   // Resolve enemy impacts first so a ball crossing an enemy damages it before any other contact removes the ball.
@@ -589,6 +672,10 @@ function updateBalls(dt, playerMoveX, playerMoveY, pushing) {
           b.vx += nx * (av - bv) * 0.35
           b.vy += ny * (av - bv) * 0.35
         }
+        resolveCircleWalls(a, a.size)
+        resolveCircleWalls(b, b.size)
+        resolveArenaBounds(a, a.size)
+        resolveArenaBounds(b, b.size)
       }
     }
   }
@@ -599,15 +686,30 @@ function update(dt) {
   if (s.mode !== 'play') return
   updateSnow(dt)
   const p = s.p
+  p.prevX = p.x
+  p.prevY = p.y
+  for (const b of s.balls) { b.prevX = b.x; b.prevY = b.y }
+  for (const e of s.enemies) { e.prevX = e.x; e.prevY = e.y }
   const dx = Number(keys.has('d') || keys.has('arrowright')) - Number(keys.has('a') || keys.has('arrowleft'))
   const dy = Number(keys.has('s') || keys.has('arrowdown')) - Number(keys.has('w') || keys.has('arrowup'))
   const len = Math.hypot(dx, dy) || 1
+  const targetVx = dx ? dx / len * PLAYER_MAX_SPEED : 0
+  const targetVy = dy ? dy / len * PLAYER_MAX_SPEED : 0
+  const acceleration = dx || dy ? PLAYER_ACCEL : PLAYER_BRAKE
+  p.vx = approach(p.vx, targetVx, acceleration * dt)
+  p.vy = approach(p.vy, targetVy, acceleration * dt)
   const oldX = p.x
   const oldY = p.y
-  p.x = Math.max(PLAYER_RADIUS, Math.min(W - PLAYER_RADIUS, p.x + dx / len * 170 * dt))
-  p.y = Math.max(PLAYER_RADIUS, Math.min(H - PLAYER_RADIUS, p.y + dy / len * 170 * dt))
+  p.x += p.vx * dt
+  p.y += p.vy * dt
   resolveCircleWalls(p, PLAYER_RADIUS)
+  resolveArenaBounds(p, PLAYER_RADIUS)
   if (dx || dy) { p.faceX = dx / len; p.faceY = dy / len }
+  const playerMove = Math.hypot(p.x - oldX, p.y - oldY)
+  if (keys.has('shift') && !s.shiftSpawned && playerMove > 0.25 && snowAt(p.x, p.y) > 0.12) {
+    s.shiftSpawned = true
+    spawnBall()
+  }
   p.inv = Math.max(0, p.inv - dt)
 
   updateEnemies(dt)
@@ -621,22 +723,33 @@ function update(dt) {
 }
 
 function drawSnow() {
-  for (const cell of s.snow) {
-    if (cell.charge >= 0.995) continue
-    const used = 1 - cell.charge
-    ctx.fillStyle = `rgba(105, 151, 169, ${0.12 + used * 0.32})`
-    ctx.fillRect(cell.x + 1, cell.y + 1, SNOW_TILE - 2, SNOW_TILE - 2)
-    ctx.fillStyle = `rgba(68, 109, 127, ${0.08 + used * 0.14})`
+  for (const mark of s.snowMarks) {
+    const alpha = Math.min(0.32, 0.06 + mark.depth * 1.45)
+    const r = mark.radius
+    const scuff = ctx.createRadialGradient(mark.x, mark.y, r * 0.08, mark.x, mark.y, r)
+    scuff.addColorStop(0, `rgba(99, 145, 163, ${alpha})`)
+    scuff.addColorStop(0.55, `rgba(119, 164, 180, ${alpha * 0.62})`)
+    scuff.addColorStop(1, 'rgba(150, 192, 205, 0)')
+    ctx.fillStyle = scuff
     ctx.beginPath()
-    ctx.ellipse(cell.x + SNOW_TILE / 2, cell.y + SNOW_TILE / 2, 10 + used * 10, 5 + used * 6, -0.3, 0, Math.PI * 2)
+    ctx.arc(mark.x, mark.y, r, 0, Math.PI * 2)
     ctx.fill()
   }
 }
 
-function drawBall(b) {
+function renderPosition(body, alpha) {
+  const prevX = body.prevX ?? body.x
+  const prevY = body.prevY ?? body.y
+  return { x: prevX + (body.x - prevX) * alpha, y: prevY + (body.y - prevY) * alpha }
+}
+
+function drawBall(b, alpha = 1) {
+  const position = renderPosition(b, alpha)
+  const x = position.x
+  const y = position.y
   const r = b.size
   ctx.save()
-  ctx.translate(b.x, b.y)
+  ctx.translate(x, y)
   ctx.rotate(b.rotation)
   const shine = ctx.createRadialGradient(-r * 0.34, -r * 0.4, r * 0.08, 0, 0, r * 1.18)
   shine.addColorStop(0, '#ffffff')
@@ -662,32 +775,27 @@ function drawBall(b) {
   }
   ctx.restore()
   const barW = Math.max(28, r * 1.35)
-  const barY = b.y - r - 10
+  const barY = y - r - 10
   ctx.fillStyle = '#163249'
-  ctx.fillRect(b.x - barW / 2, barY, barW, 5)
+  ctx.fillRect(x - barW / 2, barY, barW, 5)
   ctx.fillStyle = b.hp <= 1 ? '#e86f75' : '#7fe0b0'
-  ctx.fillRect(b.x - barW / 2, barY, barW * Math.max(0, b.hp / b.maxHp), 5)
+  ctx.fillRect(x - barW / 2, barY, barW * Math.max(0, b.hp / b.maxHp), 5)
   ctx.strokeStyle = '#f1fbff'
   ctx.lineWidth = 1
-  ctx.strokeRect(b.x - barW / 2, barY, barW, 5)
+  ctx.strokeRect(x - barW / 2, barY, barW, 5)
 }
 
-function draw() {
+function draw(alpha = 1) {
   ctx.clearRect(0, 0, W, H)
-  ctx.fillStyle = '#d7edf5'
+  ctx.fillStyle = '#e0f0f5'
   ctx.fillRect(0, 0, W, H)
-  ctx.strokeStyle = '#c1e0eb'
-  ctx.lineWidth = 1
-  for (let x = 0; x < W; x += SNOW_TILE) {
-    for (let y = 0; y < H; y += SNOW_TILE) ctx.strokeRect(x, y, SNOW_TILE, SNOW_TILE)
-  }
-  drawSnow()
-  ctx.fillStyle = '#b2d5e3'
-  for (const [x, y, r] of [[82, 100, 3], [166, 408, 4], [878, 175, 3], [754, 458, 3]]) {
+  ctx.fillStyle = 'rgba(160, 199, 212, .25)'
+  for (const speck of SNOW_SPECKS) {
     ctx.beginPath()
-    ctx.arc(x, y, r, 0, Math.PI * 2)
+    ctx.arc(speck.x, speck.y, speck.r, 0, Math.PI * 2)
     ctx.fill()
   }
+  drawSnow()
   for (const w of s.walls) {
     ctx.fillStyle = '#91aebb'
     ctx.fillRect(w.x + 4, w.y + 5, w.w, w.h)
@@ -700,13 +808,14 @@ function draw() {
     ctx.fillRect(w.x + 2, w.y + 2, Math.max(0, w.w - 4), Math.min(4, w.h - 4))
   }
   for (const e of s.enemies) {
+    const enemyPosition = renderPosition(e, alpha)
     if (e.attackWindup > 0) {
       const target = findEnemyTarget(e, e.attackTarget)
       if (target) {
         ctx.strokeStyle = '#efb45f'
         ctx.lineWidth = 2
         ctx.beginPath()
-        ctx.moveTo(e.x, e.y)
+        ctx.moveTo(enemyPosition.x, enemyPosition.y)
         ctx.lineTo(target.x, target.y)
         ctx.stroke()
         ctx.strokeStyle = '#ffd98e'
@@ -717,33 +826,42 @@ function draw() {
     }
     ctx.fillStyle = e.flash > 0 ? '#fff' : '#985d67'
     ctx.beginPath()
-    ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2)
+    ctx.arc(enemyPosition.x, enemyPosition.y, e.r, 0, Math.PI * 2)
     ctx.fill()
     ctx.fillStyle = '#fff'
-    ctx.fillRect(e.x - 6, e.y - 3, 3, 3)
-    ctx.fillRect(e.x + 3, e.y - 3, 3, 3)
+    ctx.fillRect(enemyPosition.x - 6, enemyPosition.y - 3, 3, 3)
+    ctx.fillRect(enemyPosition.x + 3, enemyPosition.y - 3, 3, 3)
   }
   const p = s.p
-  for (const b of s.balls) drawBall(b)
+  for (const b of s.balls) drawBall(b, alpha)
+  const playerPosition = renderPosition(p, alpha)
   ctx.globalAlpha = p.inv > 0 ? 0.5 : 1
   ctx.fillStyle = '#fff'
   ctx.beginPath()
-  ctx.arc(p.x, p.y + 9, PLAYER_RADIUS, 0, Math.PI * 2)
-  ctx.arc(p.x, p.y - 7, 11, 0, Math.PI * 2)
+  ctx.arc(playerPosition.x, playerPosition.y + 9, PLAYER_RADIUS, 0, Math.PI * 2)
+  ctx.arc(playerPosition.x, playerPosition.y - 7, 11, 0, Math.PI * 2)
   ctx.fill()
   ctx.strokeStyle = '#7da6b5'
   ctx.stroke()
   ctx.fillStyle = '#263745'
-  ctx.fillRect(p.x - 5, p.y - 11, 3, 3)
-  ctx.fillRect(p.x + 3, p.y - 11, 3, 3)
+  ctx.fillRect(playerPosition.x - 5, playerPosition.y - 11, 3, 3)
+  ctx.fillRect(playerPosition.x + 3, playerPosition.y - 11, 3, 3)
   ctx.globalAlpha = 1
 }
 
 function frame(t) {
-  const dt = Math.min(0.04, (t - last) / 1000 || 0)
+  const dt = Math.min(0.1, (t - last) / 1000 || 0)
   last = t
-  update(dt)
-  draw()
+  accumulator += dt
+  let steps = 0
+  while (accumulator >= FIXED_STEP && steps < MAX_STEPS_PER_FRAME) {
+    update(FIXED_STEP)
+    accumulator -= FIXED_STEP
+    steps++
+  }
+  if (steps === MAX_STEPS_PER_FRAME && accumulator >= FIXED_STEP) accumulator %= FIXED_STEP
+  renderAlpha = accumulator / FIXED_STEP
+  draw(renderAlpha)
   requestAnimationFrame(frame)
 }
 
@@ -757,17 +875,21 @@ window.addEventListener('keydown', e => {
   if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault()
   const freshPress = !keys.has(k)
   keys.add(k)
-  if (k === 'shift' && freshPress && s.mode === 'play') {
-    const nearby = s.balls.some(b => !b.punched && Math.hypot(b.x - s.p.x, b.y - s.p.y) <= PLAYER_RADIUS + b.size + 78)
-    if (!nearby) spawnBall()
-  }
+  if (k === 'shift' && freshPress && s.mode === 'play') s.shiftSpawned = false
   if (k === ' ' && freshPress && s.mode === 'play') punchBall()
   if (k === 'enter' && s.mode === 'title') begin()
   if (k === 'r' && s.mode !== 'play') reset()
   if (s.mode === 'upgrade' && (k === '1' || k === '2')) chooseUpgrade(() => k === '1' ? s.damage++ : s.p.hp = Math.min(7, s.p.hp + 2))
 })
 
-window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()))
-window.addEventListener('blur', () => keys.clear())
+window.addEventListener('keyup', e => {
+  const k = e.key.toLowerCase()
+  keys.delete(k)
+  if (k === 'shift') s.shiftSpawned = false
+})
+window.addEventListener('blur', () => {
+  keys.clear()
+  s.shiftSpawned = false
+})
 reset()
 requestAnimationFrame(frame)
