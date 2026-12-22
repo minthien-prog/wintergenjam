@@ -44,13 +44,13 @@ function selectDirection(e, spec) {
 }
 
 function selectColumn(e, spec) {
-  const frames = spec.frames || { idle: [0], walk: [1, 2], windup: [3], attack: [4] }
+  const frames = spec.frames || { idle: [0], walk: [0, 1, 0, 2], windup: [3], attack: [4] }
   const state = e.animState || 'idle'
   if (state === 'attack') return frames.attack[0]
   if (state === 'windup') return frames.windup[0]
   if (state === 'walk') {
     const walk = frames.walk
-    const stepMs = e.boss ? 210 : 175
+    const stepMs = e.boss ? 190 : 155
     return walk[Math.floor((e.animMs || 0) / stepMs) % walk.length]
   }
   return frames.idle[0]
@@ -63,7 +63,14 @@ export function drawEnemySprite(ctx, e, position) {
 
   const col = selectColumn(e, spec)
   const { row, flipX } = selectDirection(e, spec)
-  const { frameWidth: w, frameHeight: h, pivotPx, scale } = spec
+  const scale = spec.scale
+  const cell = spec.cells?.[row]?.[col]
+  const sx = cell ? cell[0] : col * spec.frameWidth
+  const sy = cell ? cell[1] : row * spec.frameHeight
+  const sw = cell ? cell[2] : spec.frameWidth
+  const sh = cell ? cell[3] : spec.frameHeight
+  const px = cell ? cell[4] : spec.pivotPx.x
+  const py = cell ? cell[5] : spec.pivotPx.y
   const feetY = e.r * 0.72
   const liftY = (e.airborne || 0) * 44
   const shadowScale = Math.max(0.45, 1 - liftY / 90)
@@ -90,7 +97,7 @@ export function drawEnemySprite(ctx, e, position) {
   } else if (e.healFlash > 0) {
     ctx.filter = 'brightness(1.25) hue-rotate(-30deg)'
   }
-  ctx.drawImage(sheet, col * w, row * h, w, h, -pivotPx.x, -pivotPx.y, w, h)
+  ctx.drawImage(sheet, sx, sy, sw, sh, -px, -py, sw, sh)
   ctx.restore()
 
   // Subtle front shield arc flash when Rook deflects a frontal snowball
