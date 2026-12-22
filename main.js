@@ -1,4 +1,5 @@
 import { ROOM_LAYOUTS } from './rooms.js'
+import { ballContact, drawCandle, loadCandle, makeThrow, playerPose, throwKind } from './candle.js'
 import { UPGRADES } from './upgrades.js'
 import { createRandomSeed, createSeededRandom, shuffleWithRng } from './random.js'
 
@@ -39,8 +40,10 @@ const SNOW_SPECKS = Array.from({ length: 150 }, (_, i) => ({
   y: (i * 293.71 + 41) % H,
   r: 0.8 + (i % 4) * 0.38
 }))
-canvas.width = W
-canvas.height = H
+canvas.width = W * 2
+canvas.height = H * 2
+ctx.scale(2, 2)
+let spritesReady = false
 
 let keys = new Set()
 let last = 0
@@ -64,7 +67,7 @@ function reset(seedOverride = null) {
   const rng = createSeededRandom(seed)
   const weather = WEATHER_RULES[Math.floor(rng() * WEATHER_RULES.length)]
   s = {
-    p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 1, faceY: 0, faceLock: 0 },
+    p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 0, faceY: 1, walking: false, poseMs: 0 },
     balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [], pendingThrow: null,
     mouseHeld: false, rollSpawned: false, rollBlocked: false, rollBallId: null, rollPointerId: null,
     cursorX: W / 2, cursorY: H / 2,
@@ -86,17 +89,18 @@ function reset(seedOverride = null) {
   accumulator = 0
   setRoom(s.roomOrder[0])
   overlay.hidden = false
-  document.querySelector('#title').textContent = 'Roll it. Ram them.'
-  document.querySelector('#message').textContent = `Hold the left mouse button and move to roll a snowball in front of you. It follows your movement and grows as it rolls over fresh snow. Release the mouse to shoot it toward your cursor. Survive 20 waves through 20 randomly selected rooms from a pool of 30. ${weather.name}: ${weather.description} Seed ${seedLabel()} can be replayed with ?seed=${seedLabel()} in the URL.`
+  document.querySelector('#title').textContent = 'Keep the flame alive'
+  document.querySelector('#message').textContent = `Hold left mouse and move over fresh snow to grow a snowball. Release toward your cursor to toss, throw overhead, or shove as it grows. Survive ${TOTAL_WAVES} waves. ${weather.name}: ${weather.description} Replay with ?seed=${seedLabel()}.`
   const actions = document.querySelector('#actions')
   actions.replaceChildren()
   const startButton = document.createElement('button')
   startButton.className = 'start'
   startButton.id = 'start'
-  startButton.textContent = 'Start run'
+  startButton.disabled = !spritesReady
+  startButton.textContent = spritesReady ? 'Start run' : 'Loading…'
   startButton.addEventListener('click', begin)
   actions.append(startButton)
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
   hud()
 }
 
@@ -172,7 +176,7 @@ function spawnBall() {
   s.balls.push({
     id: s.nextBallId++, x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y, size: r,
     vx: 0, vy: 0, rotation: 0,
-    punched: false, rolling: false, idleTime: 0
+    punched: false, rolling: false, rollMs: 0, idleTime: 0
   })
   s.rollBallId = s.nextBallId - 1
   s.gripBallId = s.rollBallId
@@ -205,6 +209,8 @@ function setRoom(index) {
   s.gripBallId = null
   s.gripGapTime = 0
   s.p.inv = 0
+  s.p.poseMs = 0
+  s.p.walking = false
 }
 
 function resolveCircleWalls(body, r, bounce = 0) {
@@ -258,10 +264,12 @@ function resolveArenaBounds(body, r, bounce = 0) {
 
 function hud() {
   waveUI.textContent = `${Math.min(s.wave, TOTAL_WAVES)} / ${TOTAL_WAVES}`
-  healthUI.textContent = '♥ '.repeat(Math.max(0, s.p.hp)).trim() || 'Melted'
+  healthUI.textContent = '♥ '.repeat(Math.max(0, s.p.hp)).trim() || 'Out'
   seedUI.textContent = seedLabel()
   weatherUI.textContent = s.weather.name
-  if (!s.balls.length) sizeUI.textContent = 'Hold mouse to roll'
+  const held = s.balls.find(b => b.id === (s.pendingThrow?.ballId ?? s.rollBallId))
+  if (held) sizeUI.textContent = `${s.balls.length} · ${throwKind(held.size)}`
+  else if (!s.balls.length) sizeUI.textContent = 'Hold mouse to roll'
   else {
     const largest = Math.max(...s.balls.map(b => b.size))
     sizeUI.textContent = `${s.balls.length} · ${Math.round(largest)} max`
@@ -426,7 +434,7 @@ function performEnemyAttack(e) {
     resolveCircleWalls(s.p, PLAYER_RADIUS)
     resolveArenaBounds(s.p, PLAYER_RADIUS)
     if (s.p.hp <= 0) {
-      finish('lost', 'Snowman melted', 'The cold caught up. Keep moving, and watch for enemy attack windups.', 'Play again')
+      finish('lost', 'Your flame went out', 'The cold caught up. Keep moving, and watch for enemy attack windups.', 'Play again')
     }
   }
 }
@@ -468,10 +476,10 @@ function updateEnemies(dt) {
 }
 
 function begin() {
-  if (s.mode !== 'title') return
+  if (!spritesReady || s.mode !== 'title') return
   s.mode = 'play'
   overlay.hidden = true
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
   spawn()
 }
 
@@ -537,7 +545,7 @@ function chooseUpgrade(index) {
   s.mode = 'play'
   overlay.hidden = true
   spawn()
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
   hud()
 }
 
@@ -559,29 +567,38 @@ function gripBall(b) {
   const d = Math.hypot(dx, dy) || 1
   s.gripNx = dx / d
   s.gripNy = dy / d
-  hint.textContent = `${s.roomName} · ball follows in front · release mouse to shoot at cursor`
+  hint.textContent = `${s.roomName} · ball follows in front · release mouse to throw at cursor`
 }
 
 function queueThrow(ballId, cursorX, cursorY) {
   const b = s.balls.find(ball => ball.id === ballId && !ball.punched)
   if (!b) return
-  const dx = cursorX - b.x
-  const dy = cursorY - b.y
+  const dx = cursorX - s.p.x
+  const dy = cursorY - s.p.y
   const d = Math.hypot(dx, dy)
   const dirX = d > 1 ? dx / d : s.p.faceX
   const dirY = d > 1 ? dy / d : s.p.faceY
-  s.pendingThrow = { ballId, dirX, dirY, timeLeft: 0.12 }
+  s.pendingThrow = makeThrow(b, dirX, dirY)
+  s.p.vx = s.p.vy = 0
   b.vx = 0
   b.vy = 0
-  hint.textContent = `${s.roomName} · turning toward throw`
 }
 
-function shootBallAt(ballId, dirX, dirY) {
+function releaseProjectile(action) {
+  const { ballId, dirX, dirY } = action
+  s.pendingThrow = null
   const b = s.balls.find(ball => ball.id === ballId && !ball.punched)
   if (!b) return
-  s.p.faceX = dirX
-  s.p.faceY = dirY
-  s.p.faceLock = 0.25
+  s.recovery = action
+  // The collider stays on the ground. Start the drawing at the exact mitten
+  // position and let it converge on the projectile over the release frame.
+  const offset = ballContact({ ...action, frame: action.releaseColumnIndex }, b.size)
+  b.launch = {
+    dx: s.p.x + offset.x - b.x, dy: s.p.y + offset.y - b.y,
+    age: 0, duration: action.releaseDuration
+  }
+  b.prevX = b.x
+  b.prevY = b.y
   const speed = Math.max(300, 420 - b.size * 1.5) * s.shotSpeedMultiplier
   s.shotsFired++
   if (s.gripBallId === b.id) {
@@ -607,6 +624,9 @@ function pointerPosition(event) {
 
 function cancelRoll() {
   if (!s) return
+  const windingUp = s.balls.find(b => b.id === s.pendingThrow?.ballId)
+  if (windingUp) windingUp.vx = windingUp.vy = 0
+  s.recovery = null
   s.mouseHeld = false
   s.rollSpawned = false
   s.rollBallId = null
@@ -627,7 +647,7 @@ function releaseRoll(cursorX, cursorY, fire = true) {
   s.gripBallId = null
   s.gripGapTime = 0
   s.rollBlocked = false
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
   if (fire && s.mode === 'play' && ballId != null) queueThrow(ballId, cursorX, cursorY)
 }
 
@@ -764,6 +784,10 @@ function updateBalls(dt, pushing) {
   }
   for (const b of s.balls) {
     b.rolling = false
+    if (b.launch) {
+      b.launch.age += dt * 1000
+      if (b.launch.age > b.launch.duration + dt * 1000) b.launch = null
+    }
     const oldX = b.x
     const oldY = b.y
     const pendingThrow = s.pendingThrow?.ballId === b.id
@@ -775,7 +799,7 @@ function updateBalls(dt, pushing) {
       const currentAngle = Math.atan2(previousNy, previousNx)
       const facingAngle = Math.atan2(s.p.faceY, s.p.faceX)
       const angleDelta = Math.atan2(Math.sin(facingAngle - currentAngle), Math.cos(facingAngle - currentAngle))
-      const nextAngle = currentAngle + angleDelta * (1 - Math.exp(-30 * dt))
+      const nextAngle = pendingThrow ? facingAngle : currentAngle + angleDelta * (1 - Math.exp(-30 * dt))
       s.gripNx = Math.cos(nextAngle)
       s.gripNy = Math.sin(nextAngle)
       const reach = PLAYER_RADIUS + b.size + 5
@@ -787,7 +811,16 @@ function updateBalls(dt, pushing) {
       }
       resolveCircleWalls(target, b.size)
       resolveArenaBounds(target, b.size)
-      if (!ballPathClear(oldX, oldY, target.x, target.y, b.size)) {
+      // Never show a ball in her hands on the far side of a blocked turn.
+      const clearPath = ballPathClear(oldX, oldY, target.x, target.y, b.size)
+      if (pendingThrow && (!clearPath ||
+          Math.hypot(target.x - s.p.x - s.gripNx * reach, target.y - s.p.y - s.gripNy * reach) > 2)) {
+        s.pendingThrow = null
+        b.vx = b.vy = 0
+        hint.textContent = `${s.roomName} · turn blocked · get beside the ball to try again`
+        continue
+      }
+      if (!clearPath) {
         s.gripNx = previousNx
         s.gripNy = previousNy
         target.x = oldX
@@ -831,6 +864,9 @@ function updateBalls(dt, pushing) {
       b.rolling = !pendingThrow && travel > 0.1 && playerTravel > 0.1
       b.rotation += travel / Math.max(b.size, 1)
       if (b.rolling) {
+        // Pause in place, including time already spent on the current drawing.
+        const stride = Math.min(playerTravel, travel, PLAYER_MAX_SPEED * dt)
+        b.rollMs += stride * 1000 / PLAYER_MAX_SPEED
         s.rollDistance += travel
         useSnow(b, oldX, oldY, b.x, b.y)
       }
@@ -1001,10 +1037,12 @@ function update(dt) {
   p.y += p.vy * dt
   resolveCircleWalls(p, PLAYER_RADIUS)
   resolveArenaBounds(p, PLAYER_RADIUS)
-  p.faceLock = Math.max(0, p.faceLock - dt)
+  if (s.recovery) {
+    s.recovery.elapsed += dt * 1000
+    if (s.recovery.elapsed >= s.recovery.duration) s.recovery = null
+  }
   if (s.pendingThrow) {
     const pending = s.pendingThrow
-    pending.timeLeft = Math.max(0, pending.timeLeft - dt)
     const currentAngle = Math.atan2(p.faceY, p.faceX)
     const targetAngle = Math.atan2(pending.dirY, pending.dirX)
     const angleDelta = Math.atan2(Math.sin(targetAngle - currentAngle), Math.cos(targetAngle - currentAngle))
@@ -1012,15 +1050,20 @@ function update(dt) {
     const nextAngle = currentAngle + Math.sign(angleDelta) * turnAmount
     p.faceX = Math.cos(nextAngle)
     p.faceY = Math.sin(nextAngle)
-    if (pending.timeLeft <= 0 && Math.abs(angleDelta) <= turnAmount + 0.001) {
-      s.pendingThrow = null
-      shootBallAt(pending.ballId, pending.dirX, pending.dirY)
+    if (Math.abs(angleDelta) <= turnAmount + 0.001) {
+      p.faceX = pending.dirX
+      p.faceY = pending.dirY
+      pending.elapsed = pending.elapsed < 0 ? 0 : pending.elapsed + dt * 1000
     }
-  } else if ((moveX || moveY) && p.faceLock <= 0) {
+  } else if ((moveX || moveY) && !s.recovery) {
     p.faceX = moveX / len
     p.faceY = moveY / len
   }
   const playerMove = Math.hypot(p.x - oldX, p.y - oldY)
+  const walking = playerMove > 0.1
+  if (p.walking !== walking) p.poseMs = 0
+  p.walking = walking
+  p.poseMs += walking ? playerMove * 1000 / PLAYER_MAX_SPEED : dt * 1000
   if (s.mouseHeld && !s.rollBlocked && s.rollBallId == null && playerMove > 0.25) {
     const nearby = closestTouchableBall(4)
     if (nearby) gripBall(nearby)
@@ -1034,9 +1077,12 @@ function update(dt) {
   updateEnemies(dt)
   if (s.mode !== 'play') return
   updateBalls(dt, s.mouseHeld)
+  if (s.pendingThrow && s.pendingThrow.elapsed >= s.pendingThrow.releaseMs) {
+    releaseProjectile(s.pendingThrow)
+  }
   if (!s.enemies.length) {
     if (s.wave >= TOTAL_WAVES) {
-      finish('won', 'Snowman survives!', `All ${TOTAL_WAVES} waves cleared! Seed ${seedLabel()} · ${s.kills} enemies down · ${Math.round(s.rollDistance)} px rolled · ${s.shotsFired} throws · ${s.ballHits} hits.`, 'Play again')
+      finish('won', 'Your flame still burns!', `All ${TOTAL_WAVES} waves cleared! Seed ${seedLabel()} · ${s.kills} enemies down · ${Math.round(s.rollDistance)} px rolled · ${s.shotsFired} throws · ${s.ballHits} hits.`, 'Play again')
     } else {
       finish('upgrade', `Wave ${s.wave} clear`, 'Choose one upgrade. Your seed and weather shape each run; room layouts vary across the 20 waves.', 'Choose upgrade')
     }
@@ -1065,8 +1111,7 @@ function renderPosition(body, alpha) {
   return { x: prevX + (body.x - prevX) * alpha, y: prevY + (body.y - prevY) * alpha }
 }
 
-function drawBall(b, alpha = 1) {
-  const position = renderPosition(b, alpha)
+function drawBall(b, position) {
   const x = position.x
   const y = position.y
   const r = b.size
@@ -1155,31 +1200,35 @@ function draw(alpha = 1) {
     ctx.fillRect(enemyPosition.x + 3, enemyPosition.y - 3, 3, 3)
   }
   const p = s.p
-  for (const b of s.balls) drawBall(b, alpha)
   const playerPosition = renderPosition(p, alpha)
-  ctx.globalAlpha = p.inv > 0 ? 0.5 : 1
-  ctx.fillStyle = '#fff'
-  ctx.beginPath()
-  ctx.arc(playerPosition.x, playerPosition.y + 9, PLAYER_RADIUS, 0, Math.PI * 2)
-  ctx.arc(playerPosition.x, playerPosition.y - 7, 11, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.strokeStyle = '#7da6b5'
-  ctx.stroke()
-  ctx.save()
-  ctx.translate(playerPosition.x, playerPosition.y - 7)
-  ctx.rotate(Math.atan2(p.faceY, p.faceX))
-  ctx.fillStyle = '#263745'
-  ctx.fillRect(1, -4, 3, 3)
-  ctx.fillRect(1, 2, 3, 3)
-  ctx.fillStyle = '#ed9a4c'
-  ctx.beginPath()
-  ctx.moveTo(4, -1.5)
-  ctx.lineTo(12, 0)
-  ctx.lineTo(4, 1.5)
-  ctx.closePath()
-  ctx.fill()
-  ctx.restore()
-  ctx.globalAlpha = 1
+  const pose = playerPose(s)
+  const foreground = []
+  for (const b of s.balls) {
+    const pos = renderPosition(b, alpha)
+    let behind = pos.y < playerPosition.y - 1
+    if (pose.rollId === b.id) {
+      const contact = ballContact(pose, b.size)
+      pos.x = playerPosition.x + contact.x
+      pos.y = playerPosition.y + contact.y
+      behind = pose.row > 2
+    } else if (s.pendingThrow?.ballId === b.id && pose.kind) {
+      const contact = ballContact(pose, b.size)
+      pos.x = playerPosition.x + contact.x
+      pos.y = playerPosition.y + contact.y
+      const overhead = pose.kind === 'medium' && pose.frame === 2
+      const backswing = pose.kind === 'light' && pose.frame === 1
+      behind = pose.row > 2 && !overhead && !backswing
+    } else if (b.launch) {
+      const age = Math.max(0, b.launch.age - (1 - alpha) * FIXED_STEP * 1000)
+      const weight = Math.max(0, 1 - age / b.launch.duration)
+      pos.x += b.launch.dx * weight
+      pos.y += b.launch.dy * weight
+    }
+    if (behind) drawBall(b, pos)
+    else foreground.push([b, pos])
+  }
+  drawCandle(ctx, pose, playerPosition, p.inv > 0)
+  for (const [ball, position] of foreground) drawBall(ball, position)
 }
 
 function frame(t) {
@@ -1201,6 +1250,7 @@ function frame(t) {
 canvas.addEventListener('pointerdown', e => {
   if (e.button !== 0 || s.mode !== 'play' || s.mouseHeld || s.pendingThrow) return
   e.preventDefault()
+  s.recovery = null
   const point = pointerPosition(e)
   s.mouseHeld = true
   s.rollSpawned = false
@@ -1224,13 +1274,13 @@ window.addEventListener('pointerup', e => {
 window.addEventListener('pointercancel', e => {
   if (!s.mouseHeld || s.rollPointerId !== e.pointerId) return
   cancelRoll()
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
 })
 
 canvas.addEventListener('lostpointercapture', e => {
   if (!s.mouseHeld || s.rollPointerId !== e.pointerId) return
   cancelRoll()
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
 })
 
 window.addEventListener('keydown', e => {
@@ -1255,4 +1305,13 @@ window.addEventListener('blur', () => {
   cancelRoll()
 })
 reset()
-requestAnimationFrame(frame)
+loadCandle().then(() => {
+  spritesReady = true
+  const start = document.querySelector('#start')
+  start.disabled = false
+  start.textContent = 'Start run'
+  requestAnimationFrame(frame)
+}).catch(error => {
+  console.error(error)
+  document.querySelector('#message').textContent = 'Could not load the player sprites. Reload to try again.'
+})

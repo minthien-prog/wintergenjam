@@ -1,0 +1,64 @@
+{
+  "columns": 5,
+  "rows": 5,
+  "frameWidth": 320,
+  "frameHeight": 320,
+  "pivotPx": { "x": 160, "y": 300 },
+  "directions": {
+    "down":       { "row": 0, "flipX": false },
+    "down-right": { "row": 1, "flipX": false },
+    "right":      { "row": 2, "flipX": false },
+    "up-right":   { "row": 3, "flipX": false },
+    "up":         { "row": 4, "flipX": false },
+    "up-left":    { "row": 3, "flipX": true },
+    "left":       { "row": 2, "flipX": true },
+    "down-left":  { "row": 1, "flipX": true }
+  },
+  "snowballLayer": "separate",
+  "animations": {
+    "idle": {
+      "file": "idle.png",
+      "loop": true,
+      "sequence": [0, 1, 2, 1, 0, 3, 4],
+      "frameDurationsMs": [480, 330, 260, 330, 290, 120, 290]
+    },
+    "walk": {
+      "file": "walk.png",
+      "loop": true,
+      "frameDurationsMs": [170, 180, 150, 110, 90]
+    },
+    "roll-small": {
+      "file": "roll-small.png",
+      "loop": true,
+      "frameDurationsMs": [130, 130, 130, 130, 130]
+    },
+    "roll-medium": {
+      "file": "roll-medium.png",
+      "loop": true,
+      "frameDurationsMs": [130, 130, 130, 130, 130]
+    },
+    "roll-large": {
+      "file": "roll-large.png",
+      "loop": true,
+      "frameDurationsMs": [130, 130, 130, 130, 130]
+    },
+    "throw-light": {
+      "file": "throw-light.png",
+      "loop": false,
+      "frameDurationsMs": [85, 85, 85, 85, 105],
+      "releaseColumnIndex": 3
+    },
+    "throw-medium": {
+      "file": "throw-medium.png",
+      "loop": false,
+      "frameDurationsMs": [100, 100, 100, 100, 125],
+      "releaseColumnIndex": 3
+    },
+    "throw-heavy": {
+      "file": "throw-heavy.png",
+      "loop": false,
+      "frameDurationsMs": [125, 125, 125, 125, 155],
+      "releaseColumnIndex": 3
+    }
+  }
+}

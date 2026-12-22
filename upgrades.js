@@ -50,7 +50,7 @@ export const UPGRADES = [
   {
     id: 'warm_coal',
     name: 'Warm Coal',
-    description: 'Restore 1 snowman heart.',
+    description: 'Restore 1 heart.',
     effect: 'heal',
     amount: 1,
     maxStacks: 6,
