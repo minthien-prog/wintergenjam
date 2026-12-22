@@ -1,3 +1,7 @@
+import { ROOM_LAYOUTS } from './rooms.js'
+import { UPGRADES } from './upgrades.js'
+import { createRandomSeed, createSeededRandom, shuffleWithRng } from './random.js'
+
 const canvas = document.querySelector('#game')
 const ctx = canvas.getContext('2d')
 const hint = document.querySelector('#hint')
@@ -5,17 +9,31 @@ const overlay = document.querySelector('#overlay')
 const waveUI = document.querySelector('#wave')
 const healthUI = document.querySelector('#health')
 const sizeUI = document.querySelector('#size')
+const seedUI = document.querySelector('#seed')
+const weatherUI = document.querySelector('#weather')
 
 const W = 960
 const H = 540
 const PLAYER_RADIUS = 15
+const PLAYER_MAX_HP = 7
+const TOTAL_WAVES = 20
 const MAX_BALLS = 5
 const MAX_BALL_SIZE = 50
 const PLAYER_MAX_SPEED = 176
 const PLAYER_ACCEL = 980
 const PLAYER_BRAKE = 1450
+const SNOW_MARK_EPSILON = 0.006
+const BALL_IDLE_FADE_DELAY = 1.5
+const BALL_IDLE_FADE_DURATION = 3.5
+const BALL_IDLE_TIMEOUT = BALL_IDLE_FADE_DELAY + BALL_IDLE_FADE_DURATION
+const THROW_TURN_RATE = 18
 const FIXED_STEP = 1 / 60
 const MAX_STEPS_PER_FRAME = 5
+const WEATHER_RULES = [
+  { id: 'powderfall', name: 'Powderfall', description: 'Snow grows faster, and enemies move faster.', growthMultiplier: 1.2, enemySpeedMultiplier: 1.1 },
+  { id: 'hard_crust', name: 'Hard Crust', description: 'Snow grows slower, but impacts hit harder.', growthMultiplier: 0.8, enemySpeedMultiplier: 0.95, damageBonus: 1 },
+  { id: 'black_ice', name: 'Black Ice', description: 'Thrown snowballs slide farther.', growthMultiplier: 1, enemySpeedMultiplier: 1, shotFriction: 0.38, shotSpeedMultiplier: 1.1 }
+]
 const SNOW_SPECKS = Array.from({ length: 150 }, (_, i) => ({
   x: (i * 167.37 + 83) % W,
   y: (i * 293.71 + 41) % H,
@@ -24,35 +42,60 @@ const SNOW_SPECKS = Array.from({ length: 150 }, (_, i) => ({
 canvas.width = W
 canvas.height = H
 
-const ROOM_LAYOUTS = [
-  { name: 'Pillar Hall', walls: [{ x: 280, y: 112, w: 38, h: 316 }, { x: 642, y: 112, w: 38, h: 316 }] },
-  { name: 'Zigzag Pass', walls: [{ x: 220, y: 112, w: 32, h: 242 }, { x: 220, y: 112, w: 282, h: 32 }, { x: 708, y: 186, w: 32, h: 242 }, { x: 458, y: 396, w: 282, h: 32 }] },
-  { name: 'Ice Garden', walls: [{ x: 350, y: 132, w: 90, h: 42 }, { x: 520, y: 132, w: 90, h: 42 }, { x: 350, y: 366, w: 90, h: 42 }, { x: 520, y: 366, w: 90, h: 42 }, { x: 252, y: 245, w: 92, h: 42 }, { x: 616, y: 245, w: 92, h: 42 }, { x: 432, y: 88, w: 96, h: 34 }, { x: 432, y: 418, w: 96, h: 34 }] }
-]
-
 let keys = new Set()
 let last = 0
 let accumulator = 0
 let renderAlpha = 1
 let s
 
-function reset() {
+function runSeedFromUrl() {
+  const rawSeed = new URLSearchParams(window.location.search).get('seed')
+  if (rawSeed == null || rawSeed.trim() === '') return createRandomSeed()
+  const parsedSeed = Number(rawSeed)
+  return Number.isSafeInteger(parsedSeed) ? (parsedSeed >>> 0) || 1 : createRandomSeed()
+}
+
+function seedLabel() {
+  return `0x${s.seed.toString(16).padStart(8, '0')}`
+}
+
+function reset(seedOverride = null) {
+  const seed = seedOverride == null ? runSeedFromUrl() : (Number(seedOverride) >>> 0) || 1
+  const rng = createSeededRandom(seed)
+  const weather = WEATHER_RULES[Math.floor(rng() * WEATHER_RULES.length)]
   s = {
-    p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 1, faceY: 0 },
-    balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [],
-    mouseHeld: false, rollSpawned: false, rollBallId: null, rollPointerId: null,
+    p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 1, faceY: 0, faceLock: 0 },
+    balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [], pendingThrow: null,
+    mouseHeld: false, rollSpawned: false, rollBlocked: false, rollBallId: null, rollPointerId: null,
     cursorX: W / 2, cursorY: H / 2,
     gripBallId: null, gripNx: 1, gripNy: 0, gripGapTime: 0,
+    seed, rng, weather,
+    roomOrder: shuffleWithRng(ROOM_LAYOUTS.map((_, index) => index), rng).slice(0, TOTAL_WAVES),
     room: 0, roomName: '', wave: 1, kills: 0, mode: 'title',
-    upgraded: false, damage: 0
+    damage: weather.damageBonus || 0,
+    growthMultiplier: weather.growthMultiplier || 1,
+    playerSpeedBonus: 0,
+    shotSpeedMultiplier: weather.shotSpeedMultiplier || 1,
+    shotFriction: weather.shotFriction || 0.24,
+    knockbackMultiplier: 1,
+    stunBonus: 0,
+    upgradeCounts: {}, upgradeChoices: [],
+    rollDistance: 0, shotsFired: 0, ballHits: 0
   }
   keys.clear()
   accumulator = 0
-  setRoom(0)
+  setRoom(s.roomOrder[0])
   overlay.hidden = false
   document.querySelector('#title').textContent = 'Roll it. Ram them.'
-  document.querySelector('#message').textContent = 'Hold the left mouse button and move to roll a snowball in front of you. It follows your movement and grows as it rolls over fresh snow. Release the mouse to shoot it toward your cursor. Bigger balls hit harder and slow you down while you roll them. You can have up to five balls in play.'
-  document.querySelector('#start').textContent = 'Start run'
+  document.querySelector('#message').textContent = `Hold the left mouse button and move to roll a snowball in front of you. It follows your movement and grows as it rolls over fresh snow. Release the mouse to shoot it toward your cursor. Survive 20 waves through 20 randomly selected rooms from a pool of 30. ${weather.name}: ${weather.description} Seed ${seedLabel()} can be replayed with ?seed=${seedLabel()} in the URL.`
+  const actions = document.querySelector('#actions')
+  actions.replaceChildren()
+  const startButton = document.createElement('button')
+  startButton.className = 'start'
+  startButton.id = 'start'
+  startButton.textContent = 'Start run'
+  startButton.addEventListener('click', begin)
+  actions.append(startButton)
   hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
   hud()
 }
@@ -61,6 +104,21 @@ function circleHitsWall(x, y, r, w) {
   const qx = Math.max(w.x, Math.min(w.x + w.w, x))
   const qy = Math.max(w.y, Math.min(w.y + w.h, y))
   return (x - qx) ** 2 + (y - qy) ** 2 < r * r
+}
+
+function maxBallRadiusAt(ball) {
+  let radius = Math.min(ball.x - 1, W - ball.x - 1, ball.y - 1, H - ball.y - 1)
+  for (const wall of s.walls) {
+    const qx = Math.max(wall.x, Math.min(wall.x + wall.w, ball.x))
+    const qy = Math.max(wall.y, Math.min(wall.y + wall.h, ball.y))
+    radius = Math.min(radius, Math.hypot(ball.x - qx, ball.y - qy) - 1)
+  }
+  radius = Math.min(radius, Math.hypot(ball.x - s.p.x, ball.y - s.p.y) - PLAYER_RADIUS - 2)
+  for (const other of s.balls) {
+    if (other === ball) continue
+    radius = Math.min(radius, Math.hypot(ball.x - other.x, ball.y - other.y) - other.size - 2)
+  }
+  return Math.max(0, radius)
 }
 
 function openSpot(x, y, r, avoid = null, gap = 0) {
@@ -85,27 +143,6 @@ function findOpenSpot(x, y, r, avoid = null, gap = 0) {
     }
   }
   return { x: W / 2, y: H / 2 }
-}
-
-function findBallSpot(x, y, r, ignore = null) {
-  const clear = (cx, cy) => openSpot(cx, cy, r, s.p, PLAYER_RADIUS + 8) &&
-    s.enemies.every(e => Math.hypot(cx - e.x, cy - e.y) >= r + e.r + 18) &&
-    s.balls.every(b => b === ignore || Math.hypot(cx - b.x, cy - b.y) >= r + b.size + 8)
-  if (clear(x, y)) return { x, y }
-  for (let ring = 20; ring <= 420; ring += 20) {
-    for (let i = 0; i < 32; i++) {
-      const a = i * Math.PI / 16
-      const cx = x + Math.cos(a) * ring
-      const cy = y + Math.sin(a) * ring
-      if (clear(cx, cy)) return { x: cx, y: cy }
-    }
-  }
-  for (let gy = r + 8; gy < H - r; gy += 22) {
-    for (let gx = r + 8; gx < W - r; gx += 22) {
-      if (clear(gx, gy)) return { x: gx, y: gy }
-    }
-  }
-  return null
 }
 
 function spawnBall() {
@@ -134,8 +171,8 @@ function spawnBall() {
   }
   s.balls.push({
     id: s.nextBallId++, x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y, size: r,
-    hp: 3, maxHp: 3, vx: 0, vy: 0, rotation: 0,
-    punched: false, rolling: false, hitCooldown: 0
+    vx: 0, vy: 0, rotation: 0,
+    punched: false, rolling: false, idleTime: 0
   })
   s.rollBallId = s.nextBallId - 1
   s.gripBallId = s.rollBallId
@@ -149,6 +186,11 @@ function spawnBall() {
 function setRoom(index) {
   if (!s) return
   cancelRoll()
+  keys.clear()
+  s.balls = []
+  s.nextBallId = 1
+  s.enemies = []
+  s.snowMarks = []
   const layout = ROOM_LAYOUTS[index % ROOM_LAYOUTS.length]
   s.room = index % ROOM_LAYOUTS.length
   s.roomName = layout.name
@@ -160,23 +202,9 @@ function setRoom(index) {
   s.p.prevY = s.p.y
   s.p.vx = 0
   s.p.vy = 0
-  const relocatedBalls = []
-  for (const b of s.balls) {
-    const spot = findBallSpot(b.x, b.y, b.size, b)
-    if (!spot) continue
-    b.x = spot.x
-    b.y = spot.y
-    b.prevX = spot.x
-    b.prevY = spot.y
-    b.vx = 0
-    b.vy = 0
-    b.punched = false
-    relocatedBalls.push(b)
-  }
-  s.balls = relocatedBalls
   s.gripBallId = null
   s.gripGapTime = 0
-  s.snowMarks = []
+  s.p.inv = 0
 }
 
 function resolveCircleWalls(body, r, bounce = 0) {
@@ -229,8 +257,10 @@ function resolveArenaBounds(body, r, bounce = 0) {
 }
 
 function hud() {
-  waveUI.textContent = `${Math.min(s.wave, 3)} / 3`
+  waveUI.textContent = `${Math.min(s.wave, TOTAL_WAVES)} / ${TOTAL_WAVES}`
   healthUI.textContent = '♥ '.repeat(Math.max(0, s.p.hp)).trim() || 'Melted'
+  seedUI.textContent = seedLabel()
+  weatherUI.textContent = s.weather.name
   if (!s.balls.length) sizeUI.textContent = 'Hold mouse to roll'
   else {
     const largest = Math.max(...s.balls.map(b => b.size))
@@ -240,8 +270,8 @@ function hud() {
 
 function enemySpot(r) {
   for (let n = 0; n < 100; n++) {
-    const a = Math.random() * Math.PI * 2
-    const d = 300 + Math.random() * 140
+    const a = s.rng() * Math.PI * 2
+    const d = 300 + s.rng() * 140
     const x = s.p.x + Math.cos(a) * d
     const y = s.p.y + Math.sin(a) * d
     if (openSpot(x, y, r, s.p, 190) &&
@@ -259,12 +289,14 @@ function enemySpot(r) {
 }
 
 function spawn() {
-  for (let i = 0; i < 1 + s.wave; i++) {
-    const r = 15 + Math.min(s.wave, 5)
+  const enemyCount = Math.min(10, 2 + Math.floor((s.wave - 1) / 2))
+  for (let i = 0; i < enemyCount; i++) {
+    const r = 15 + Math.min(6, Math.floor((s.wave - 1) / 3))
     const spot = enemySpot(r)
     s.enemies.push({
-      x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y, hp: s.wave > 2 ? 3 : 2, r,
-      speed: 27 + s.wave * 4, stun: 0, hitCooldown: 0,
+      x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y,
+      hp: 2 + Math.floor((s.wave - 1) / 7), r,
+      speed: (27 + s.wave * 2.3) * s.weather.enemySpeedMultiplier, stun: 0, hitCooldown: 0,
       attackCooldown: 0.45 + i * 0.12, attackWindup: 0,
       attackTarget: null, vx: 0, vy: 0, flash: 0
     })
@@ -365,22 +397,17 @@ function ballPathClear(ax, ay, bx, by, radius) {
   return true
 }
 
-function enemyTarget(e) {
-  const targets = [{ kind: 'player', id: 0, x: s.p.x, y: s.p.y, r: PLAYER_RADIUS }]
-  for (const b of s.balls) targets.push({ kind: 'ball', id: b.id, x: b.x, y: b.y, r: b.size })
-  targets.sort((a, b) => Math.hypot(e.x - a.x, e.y - a.y) - a.r * 0.2 - (Math.hypot(e.x - b.x, e.y - b.y) - b.r * 0.2))
-  return targets[0]
+function enemyTarget() {
+  return { kind: 'player', id: 0, x: s.p.x, y: s.p.y, r: PLAYER_RADIUS }
 }
 
-function findEnemyTarget(e, ref) {
-  if (!ref) return null
-  if (ref.kind === 'player') return { kind: 'player', id: 0, x: s.p.x, y: s.p.y, r: PLAYER_RADIUS }
-  const b = s.balls.find(ball => ball.id === ref.id)
-  return b ? { kind: 'ball', id: b.id, x: b.x, y: b.y, r: b.size, ball: b } : null
+function findEnemyTarget(ref) {
+  if (ref?.kind !== 'player') return null
+  return { kind: 'player', id: 0, x: s.p.x, y: s.p.y, r: PLAYER_RADIUS }
 }
 
 function performEnemyAttack(e) {
-  const target = findEnemyTarget(e, e.attackTarget)
+  const target = findEnemyTarget(e.attackTarget)
   e.attackTarget = null
   e.attackCooldown = 1.25
   if (!target) return
@@ -401,13 +428,6 @@ function performEnemyAttack(e) {
     if (s.p.hp <= 0) {
       finish('lost', 'Snowman melted', 'The cold caught up. Keep moving, and watch for enemy attack windups.', 'Play again')
     }
-  } else if (target.ball.hitCooldown <= 0) {
-    const b = target.ball
-    b.hp--
-    b.hitCooldown = 0.72
-    b.vx += nx * 125
-    b.vy += ny * 125
-    if (b.hp <= 0) s.balls = s.balls.filter(ball => ball !== b)
   }
 }
 
@@ -435,7 +455,7 @@ function updateEnemies(dt) {
       if (e.attackWindup <= 0) performEnemyAttack(e)
       continue
     }
-    const target = enemyTarget(e)
+    const target = enemyTarget()
     const d = Math.hypot(target.x - e.x, target.y - e.y)
     const attackRange = e.r + target.r + 48
     if (d <= attackRange && e.attackCooldown <= 0 && lineClear(e.x, e.y, target.x, target.y)) {
@@ -457,18 +477,27 @@ function begin() {
 
 function finish(mode, title, message, button) {
   cancelRoll()
+  keys.clear()
   s.mode = mode
   overlay.hidden = false
   document.querySelector('#title').textContent = title
   document.querySelector('#message').textContent = message
   document.querySelector('#actions').replaceChildren()
   if (mode === 'upgrade') {
-    for (const [label, apply] of [['Packed Snow · stronger hits', () => s.damage++], ['Cold Core · +2 heat', () => s.p.hp = Math.min(7, s.p.hp + 2)]]) {
+    s.upgradeChoices = shuffleWithRng(UPGRADES.filter(upgrade =>
+      (s.upgradeCounts[upgrade.id] || 0) < upgrade.maxStacks &&
+      (!upgrade.requiresMissingHealth || s.p.hp < PLAYER_MAX_HP)
+    ), s.rng).slice(0, 3)
+    for (const [index, upgrade] of s.upgradeChoices.entries()) {
       const b = document.createElement('button')
       b.className = 'start'
-      b.textContent = label
-      b.style.margin = '4px'
-      b.addEventListener('click', () => chooseUpgrade(apply))
+      b.textContent = `${index + 1}. ${upgrade.name} — ${upgrade.description}`
+      b.style.display = 'block'
+      b.style.width = '100%'
+      b.style.margin = '7px 0'
+      b.style.whiteSpace = 'normal'
+      b.style.textAlign = 'left'
+      b.addEventListener('click', () => chooseUpgrade(index))
       document.querySelector('#actions').append(b)
     }
   } else {
@@ -476,18 +505,36 @@ function finish(mode, title, message, button) {
     b.className = 'start'
     b.id = 'start'
     b.textContent = button
-    b.addEventListener('click', () => reset())
+    b.addEventListener('click', () => {
+      const replaySeed = s.seed
+      reset(replaySeed)
+      begin()
+    })
     document.querySelector('#actions').append(b)
   }
 }
 
-function chooseUpgrade(apply) {
+function applyUpgrade(upgrade) {
+  switch (upgrade.effect) {
+    case 'damage': s.damage += upgrade.amount; break
+    case 'growth': s.growthMultiplier += upgrade.amount; break
+    case 'speed': s.playerSpeedBonus += upgrade.amount; break
+    case 'shot_speed': s.shotSpeedMultiplier += upgrade.amount; break
+    case 'knockback': s.knockbackMultiplier += upgrade.amount; break
+    case 'stun': s.stunBonus += upgrade.amount; break
+    case 'heal': s.p.hp = Math.min(PLAYER_MAX_HP, s.p.hp + upgrade.amount); break
+  }
+  s.upgradeCounts[upgrade.id] = (s.upgradeCounts[upgrade.id] || 0) + 1
+}
+
+function chooseUpgrade(index) {
   if (s.mode !== 'upgrade') return
-  apply()
+  const upgrade = s.upgradeChoices[index]
+  if (!upgrade) return
+  applyUpgrade(upgrade)
   s.wave++
-  setRoom(s.wave - 1)
+  setRoom(s.roomOrder[s.wave - 1])
   s.mode = 'play'
-  s.upgraded = true
   overlay.hidden = true
   spawn()
   hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
@@ -504,6 +551,7 @@ function closestTouchableBall(extra = 4) {
 function gripBall(b) {
   s.rollBallId = b.id
   s.rollSpawned = true
+  s.rollBlocked = false
   s.gripBallId = b.id
   s.gripGapTime = 0
   const dx = b.x - s.p.x
@@ -514,7 +562,7 @@ function gripBall(b) {
   hint.textContent = `${s.roomName} · ball follows in front · release mouse to shoot at cursor`
 }
 
-function shootBallAt(ballId, cursorX, cursorY) {
+function queueThrow(ballId, cursorX, cursorY) {
   const b = s.balls.find(ball => ball.id === ballId && !ball.punched)
   if (!b) return
   const dx = cursorX - b.x
@@ -522,7 +570,20 @@ function shootBallAt(ballId, cursorX, cursorY) {
   const d = Math.hypot(dx, dy)
   const dirX = d > 1 ? dx / d : s.p.faceX
   const dirY = d > 1 ? dy / d : s.p.faceY
-  const speed = Math.max(210, 420 - b.size * 3.2)
+  s.pendingThrow = { ballId, dirX, dirY, timeLeft: 0.12 }
+  b.vx = 0
+  b.vy = 0
+  hint.textContent = `${s.roomName} · turning toward throw`
+}
+
+function shootBallAt(ballId, dirX, dirY) {
+  const b = s.balls.find(ball => ball.id === ballId && !ball.punched)
+  if (!b) return
+  s.p.faceX = dirX
+  s.p.faceY = dirY
+  s.p.faceLock = 0.25
+  const speed = Math.max(300, 420 - b.size * 1.5) * s.shotSpeedMultiplier
+  s.shotsFired++
   if (s.gripBallId === b.id) {
     s.gripBallId = null
     s.gripGapTime = 0
@@ -552,6 +613,8 @@ function cancelRoll() {
   s.rollPointerId = null
   s.gripBallId = null
   s.gripGapTime = 0
+  s.rollBlocked = false
+  s.pendingThrow = null
 }
 
 function releaseRoll(cursorX, cursorY, fire = true) {
@@ -563,8 +626,9 @@ function releaseRoll(cursorX, cursorY, fire = true) {
   s.rollBallId = null
   s.gripBallId = null
   s.gripGapTime = 0
-  if (fire && s.mode === 'play' && ballId != null) shootBallAt(ballId, cursorX, cursorY)
+  s.rollBlocked = false
   hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+  if (fire && s.mode === 'play' && ballId != null) queueThrow(ballId, cursorX, cursorY)
 }
 
 function snowAt(x, y) {
@@ -574,33 +638,65 @@ function snowAt(x, y) {
     if (distance >= mark.radius) continue
     const falloff = 1 - distance / mark.radius
     packed += mark.depth * falloff * falloff
-    if (packed >= 0.98) return 0.02
+    if (packed >= 1) return 0
   }
   return Math.max(0, 1 - packed)
+}
+
+function snowAcrossFootprint(x, y, dirX, dirY, radius) {
+  const sideX = -dirY
+  const sideY = dirX
+  let available = 0
+  for (const offset of [-0.8, -0.4, 0, 0.4, 0.8]) {
+    const sampleX = x + sideX * radius * offset
+    const sampleY = y + sideY * radius * offset
+    const insideWall = s.walls.some(w => sampleX >= w.x && sampleX <= w.x + w.w && sampleY >= w.y && sampleY <= w.y + w.h)
+    if (sampleX < 0 || sampleX > W || sampleY < 0 || sampleY > H || insideWall) continue
+    available += snowAt(sampleX, sampleY)
+  }
+  return available / 5
 }
 
 function updateSnow(dt) {
   for (const mark of s.snowMarks) {
     if (mark.delay > 0) mark.delay = Math.max(0, mark.delay - dt)
-    else mark.depth = Math.max(0, mark.depth - 0.18 * dt)
+    else {
+      mark.depth = Math.max(0, mark.depth - 0.04 * dt)
+      const recovered = mark.depth / Math.max(mark.initialDepth, 0.001)
+      mark.radius = mark.initialRadius * recovered
+    }
   }
-  s.snowMarks = s.snowMarks.filter(mark => mark.depth > 0.006)
+  s.snowMarks = s.snowMarks.filter(mark => mark.depth > SNOW_MARK_EPSILON)
 }
 
 function useSnow(b, fromX, fromY, toX, toY) {
   const distance = Math.hypot(toX - fromX, toY - fromY)
   if (distance <= 0 || b.size >= MAX_BALL_SIZE) return
-  const samples = Math.max(1, Math.ceil(distance / 10))
+  const initialCollectionRadius = Math.max(12, Math.min(72, b.size * 1.35))
+  const sampleSpacing = Math.min(10, Math.max(4, initialCollectionRadius * 0.2))
+  const samples = Math.max(1, Math.ceil(distance / sampleSpacing))
   const sampleDistance = distance / samples
   for (let i = 1; i <= samples && b.size < MAX_BALL_SIZE; i++) {
     const t = i / samples
     const x = fromX + (toX - fromX) * t
     const y = fromY + (toY - fromY) * t
-    const available = snowAt(x, y)
+    const moveX = (toX - fromX) / distance
+    const moveY = (toY - fromY) / distance
+    const collectionRadius = Math.max(12, Math.min(72, b.size * 1.35))
+    const available = snowAcrossFootprint(x, y, moveX, moveY, collectionRadius)
+    if (available <= 0.001) continue
     const used = Math.min(available, sampleDistance * 0.009)
-    if (used <= 0.001) continue
-    s.snowMarks.push({ x, y, radius: 34, depth: used, delay: 2.8 })
-    b.size = Math.min(MAX_BALL_SIZE, b.size + used * 4.8)
+    if (used <= SNOW_MARK_EPSILON) continue
+    // Add collected snow as volume: larger balls gain radius faster from the same intake.
+    const volume = b.size ** 3
+    const volumeGrowth = sampleDistance * 0.004 * available * s.growthMultiplier
+    const grownSize = Math.cbrt(Math.min(MAX_BALL_SIZE ** 3, volume * (1 + volumeGrowth)))
+    const sizeLimit = Math.min(MAX_BALL_SIZE, Math.max(b.size, maxBallRadiusAt(b)))
+    const nextSize = Math.min(grownSize, sizeLimit)
+    if (nextSize <= b.size + 0.0001) continue
+    const radius = Math.max(12, Math.min(72, b.size * 1.35))
+    s.snowMarks.push({ x, y, radius, initialRadius: radius, depth: used, initialDepth: used, delay: 7 })
+    b.size = nextSize
   }
   if (s.snowMarks.length > 1800) s.snowMarks.splice(0, s.snowMarks.length - 1800)
 }
@@ -611,19 +707,21 @@ function approach(value, target, maxStep) {
 }
 
 function hurtEnemy(e, b, speed) {
+  s.ballHits++
   const damage = Math.max(1, 1 + Math.floor(Math.max(0, b.size - 10) / 15) + Math.floor(Math.max(0, speed - 150) / 160) + s.damage)
   e.hp -= damage
   e.flash = 0.16
   e.hitCooldown = 0.48
   const dx = e.x - b.x
   const dy = e.y - b.y
-  const d = Math.hypot(dx, dy) || 1
-  const nx = dx / d
-  const ny = dy / d
-  const shove = 95 + speed * 0.5 + b.size * 3
+  const d = Math.hypot(dx, dy)
+  const ballSpeed = Math.hypot(b.vx, b.vy)
+  const nx = d > 0.001 ? dx / d : ballSpeed > 0.001 ? b.vx / ballSpeed : s.p.faceX
+  const ny = d > 0.001 ? dy / d : ballSpeed > 0.001 ? b.vy / ballSpeed : s.p.faceY
+  const shove = (95 + speed * 0.5 + b.size * 3) * s.knockbackMultiplier
   e.vx += nx * shove
   e.vy += ny * shove
-  e.stun = 0.42
+  e.stun = 0.42 + s.stunBonus
   e.attackWindup = 0
   e.attackTarget = null
   e.path = null
@@ -638,6 +736,7 @@ function hurtEnemy(e, b, speed) {
 }
 
 function removeBall(b) {
+  if (s.pendingThrow?.ballId === b.id) s.pendingThrow = null
   if (s.gripBallId === b.id) {
     s.gripBallId = null
     s.gripGapTime = 0
@@ -656,7 +755,7 @@ function updateBalls(dt, pushing) {
     s.gripBallId = null
     s.gripGapTime = 0
   }
-  if (pushing && s.gripBallId == null) {
+  if (pushing && !s.rollBlocked && s.gripBallId == null) {
     const nearby = s.rollBallId != null
       ? s.balls.find(b => b.id === s.rollBallId && !b.punched &&
         lineClear(s.p.x, s.p.y, b.x, b.y) && Math.hypot(b.x - s.p.x, b.y - s.p.y) <= PLAYER_RADIUS + b.size + 8)
@@ -665,11 +764,12 @@ function updateBalls(dt, pushing) {
   }
   for (const b of s.balls) {
     b.rolling = false
-    b.hitCooldown = Math.max(0, b.hitCooldown - dt)
     const oldX = b.x
     const oldY = b.y
-    const following = pushing && s.mouseHeld && s.rollBallId === b.id && s.gripBallId === b.id && !b.punched
+    const pendingThrow = s.pendingThrow?.ballId === b.id
+    const following = pendingThrow || (pushing && s.mouseHeld && s.rollBallId === b.id && s.gripBallId === b.id && !b.punched)
     if (following) {
+      b.idleTime = 0
       const previousNx = s.gripNx
       const previousNy = s.gripNy
       const currentAngle = Math.atan2(previousNy, previousNx)
@@ -692,15 +792,17 @@ function updateBalls(dt, pushing) {
         s.gripNy = previousNy
         target.x = oldX
         target.y = oldY
-        const playerX = oldX - previousNx * reach
-        const playerY = oldY - previousNy * reach
-        const safePlayer = { x: playerX, y: playerY, vx: 0, vy: 0 }
-        resolveCircleWalls(safePlayer, PLAYER_RADIUS)
-        resolveArenaBounds(safePlayer, PLAYER_RADIUS)
-        s.p.x = safePlayer.x
-        s.p.y = safePlayer.y
-        s.p.vx = 0
-        s.p.vy = 0
+        if (!pendingThrow) {
+          s.gripGapTime += dt
+          if (s.gripGapTime >= 0.18) {
+            s.gripBallId = null
+            s.rollBallId = null
+            s.rollBlocked = true
+            hint.textContent = `${s.roomName} · ball caught on a wall; release and re-grip from another side`
+          }
+        }
+      } else if (!pendingThrow) {
+        s.gripGapTime = 0
       }
       b.x = target.x
       b.y = target.y
@@ -726,9 +828,12 @@ function updateBalls(dt, pushing) {
       b.vy = (b.y - oldY) / dt
       const travel = Math.hypot(b.x - oldX, b.y - oldY)
       const playerTravel = Math.hypot(s.p.x - s.p.prevX, s.p.y - s.p.prevY)
-      b.rolling = travel > 0.1 && playerTravel > 0.1
+      b.rolling = !pendingThrow && travel > 0.1 && playerTravel > 0.1
       b.rotation += travel / Math.max(b.size, 1)
-      if (b.rolling) useSnow(b, oldX, oldY, b.x, b.y)
+      if (b.rolling) {
+        s.rollDistance += travel
+        useSnow(b, oldX, oldY, b.x, b.y)
+      }
       continue
     }
     const nextX = b.x + b.vx * dt
@@ -770,7 +875,7 @@ function updateBalls(dt, pushing) {
     b.rotation += travel / Math.max(b.size, 1)
     resolveCircleWalls(b, b.size, 0.04)
     resolveArenaBounds(b, b.size, 0.02)
-    const friction = Math.pow(b.punched ? 0.24 : b.rolling ? 0.34 : 0.12, dt)
+    const friction = Math.pow(b.punched ? s.shotFriction : b.rolling ? 0.34 : 0.12, dt)
     b.vx *= friction
     b.vy *= friction
     if (Math.hypot(b.vx, b.vy) < 3) { b.vx = 0; b.vy = 0 }
@@ -798,15 +903,16 @@ function updateBalls(dt, pushing) {
       const b = s.balls[j]
       const dx = b.x - a.x
       const dy = b.y - a.y
-      const d = Math.hypot(dx, dy) || 1
+      const d = Math.hypot(dx, dy)
       const min = a.size + b.size
       if (d >= min) continue
+      const angle = ((a.id * 37 + b.id * 73) % 360) * Math.PI / 180
+      const nx = d > 0.001 ? dx / d : Math.cos(angle)
+      const ny = d > 0.001 ? dy / d : Math.sin(angle)
       if (a.punched) breakSet.add(a)
       if (b.punched) breakSet.add(b)
       if (!a.punched && !b.punched) {
         const overlap = min - d
-        const nx = dx / d
-        const ny = dy / d
         const aFollowing = s.mouseHeld && s.rollBallId === a.id && s.gripBallId === a.id
         const bFollowing = s.mouseHeld && s.rollBallId === b.id && s.gripBallId === b.id
         if (aFollowing && !bFollowing) {
@@ -840,6 +946,24 @@ function updateBalls(dt, pushing) {
       }
     }
   }
+  for (const b of s.balls) {
+    if (breakSet.has(b)) continue
+    const moving = b.rolling || Math.hypot(b.vx, b.vy) > 4
+    const touchingPlayer = Math.hypot(b.x - s.p.x, b.y - s.p.y) <= b.size + PLAYER_RADIUS + 1
+    const touchingEnemy = s.enemies.some(e => Math.hypot(b.x - e.x, b.y - e.y) <= b.size + e.r + 1)
+    const touchingBall = s.balls.some(other => other !== b &&
+      Math.hypot(b.x - other.x, b.y - other.y) <= b.size + other.size + 1)
+    const touchingWall = s.walls.some(w => circleHitsWall(b.x, b.y, b.size + 1, w))
+    const touchingArenaEdge = b.x <= b.size + 1 || b.x >= W - b.size - 1 ||
+      b.y <= b.size + 1 || b.y >= H - b.size - 1
+    if (moving || touchingPlayer || touchingEnemy || touchingBall || touchingWall || touchingArenaEdge) {
+      b.idleTime = 0
+    } else {
+      b.idleTime += dt
+      if (b.idleTime > BALL_IDLE_FADE_DELAY) b.size = Math.max(0.5, b.size * Math.exp(-0.55 * dt))
+      if (b.idleTime >= BALL_IDLE_TIMEOUT) breakSet.add(b)
+    }
+  }
   for (const b of breakSet) removeBall(b)
 }
 
@@ -853,15 +977,17 @@ function update(dt) {
   for (const e of s.enemies) { e.prevX = e.x; e.prevY = e.y }
   const dx = Number(keys.has('d') || keys.has('arrowright')) - Number(keys.has('a') || keys.has('arrowleft'))
   const dy = Number(keys.has('s') || keys.has('arrowdown')) - Number(keys.has('w') || keys.has('arrowup'))
-  const len = Math.hypot(dx, dy) || 1
+  const moveX = s.pendingThrow ? 0 : dx
+  const moveY = s.pendingThrow ? 0 : dy
+  const len = Math.hypot(moveX, moveY) || 1
   const activeBall = s.mouseHeld && s.gripBallId === s.rollBallId
     ? s.balls.find(b => b.id === s.rollBallId && !b.punched)
     : null
-  const speedScale = activeBall ? Math.max(0.58, Math.pow(activeBall.size / 5, -0.25)) : 1
+  const speedScale = activeBall ? Math.max(0.58, Math.pow(activeBall.size / 5, -0.25)) * (1 + s.playerSpeedBonus) : 1
   const maxSpeed = PLAYER_MAX_SPEED * speedScale
-  const targetVx = dx ? dx / len * maxSpeed : 0
-  const targetVy = dy ? dy / len * maxSpeed : 0
-  const acceleration = dx || dy ? PLAYER_ACCEL : PLAYER_BRAKE
+  const targetVx = moveX ? moveX / len * maxSpeed : 0
+  const targetVy = moveY ? moveY / len * maxSpeed : 0
+  const acceleration = moveX || moveY ? PLAYER_ACCEL : PLAYER_BRAKE
   p.vx = approach(p.vx, targetVx, acceleration * dt)
   p.vy = approach(p.vy, targetVy, acceleration * dt)
   const currentSpeed = Math.hypot(p.vx, p.vy)
@@ -875,9 +1001,27 @@ function update(dt) {
   p.y += p.vy * dt
   resolveCircleWalls(p, PLAYER_RADIUS)
   resolveArenaBounds(p, PLAYER_RADIUS)
-  if (dx || dy) { p.faceX = dx / len; p.faceY = dy / len }
+  p.faceLock = Math.max(0, p.faceLock - dt)
+  if (s.pendingThrow) {
+    const pending = s.pendingThrow
+    pending.timeLeft = Math.max(0, pending.timeLeft - dt)
+    const currentAngle = Math.atan2(p.faceY, p.faceX)
+    const targetAngle = Math.atan2(pending.dirY, pending.dirX)
+    const angleDelta = Math.atan2(Math.sin(targetAngle - currentAngle), Math.cos(targetAngle - currentAngle))
+    const turnAmount = Math.min(Math.abs(angleDelta), THROW_TURN_RATE * dt)
+    const nextAngle = currentAngle + Math.sign(angleDelta) * turnAmount
+    p.faceX = Math.cos(nextAngle)
+    p.faceY = Math.sin(nextAngle)
+    if (pending.timeLeft <= 0 && Math.abs(angleDelta) <= turnAmount + 0.001) {
+      s.pendingThrow = null
+      shootBallAt(pending.ballId, pending.dirX, pending.dirY)
+    }
+  } else if ((moveX || moveY) && p.faceLock <= 0) {
+    p.faceX = moveX / len
+    p.faceY = moveY / len
+  }
   const playerMove = Math.hypot(p.x - oldX, p.y - oldY)
-  if (s.mouseHeld && s.rollBallId == null && playerMove > 0.25) {
+  if (s.mouseHeld && !s.rollBlocked && s.rollBallId == null && playerMove > 0.25) {
     const nearby = closestTouchableBall(4)
     if (nearby) gripBall(nearby)
     else if (!s.rollSpawned && snowAt(p.x, p.y) > 0.12) {
@@ -891,15 +1035,18 @@ function update(dt) {
   if (s.mode !== 'play') return
   updateBalls(dt, s.mouseHeld)
   if (!s.enemies.length) {
-    if (s.wave >= 3) finish('won', 'Snowman survives!', 'Three waves down. Your snowballs did the job.', 'Play again')
-    else finish('upgrade', 'Wave clear', 'Choose a modifier: Packed Snow (more damage) or Cold Core (+2 heat).', 'Choose modifier')
+    if (s.wave >= TOTAL_WAVES) {
+      finish('won', 'Snowman survives!', `All ${TOTAL_WAVES} waves cleared! Seed ${seedLabel()} · ${s.kills} enemies down · ${Math.round(s.rollDistance)} px rolled · ${s.shotsFired} throws · ${s.ballHits} hits.`, 'Play again')
+    } else {
+      finish('upgrade', `Wave ${s.wave} clear`, 'Choose one upgrade. Your seed and weather shape each run; room layouts vary across the 20 waves.', 'Choose upgrade')
+    }
   }
   hud()
 }
 
 function drawSnow() {
   for (const mark of s.snowMarks) {
-    const alpha = Math.min(0.32, 0.06 + mark.depth * 1.45)
+    const alpha = Math.min(0.28, 0.24 * mark.depth / Math.max(mark.initialDepth, 0.001))
     const r = mark.radius
     const scuff = ctx.createRadialGradient(mark.x, mark.y, r * 0.08, mark.x, mark.y, r)
     scuff.addColorStop(0, `rgba(99, 145, 163, ${alpha})`)
@@ -924,6 +1071,8 @@ function drawBall(b, alpha = 1) {
   const y = position.y
   const r = b.size
   ctx.save()
+  const fadeProgress = Math.max(0, Math.min(1, (b.idleTime - BALL_IDLE_FADE_DELAY) / BALL_IDLE_FADE_DURATION))
+  ctx.globalAlpha = 1 - fadeProgress
   ctx.translate(x, y)
   ctx.rotate(b.rotation)
   if (s.gripBallId === b.id && s.mouseHeld) {
@@ -956,15 +1105,6 @@ function drawBall(b, alpha = 1) {
     ctx.fill()
   }
   ctx.restore()
-  const barW = Math.max(28, r * 1.35)
-  const barY = y - r - 10
-  ctx.fillStyle = '#163249'
-  ctx.fillRect(x - barW / 2, barY, barW, 5)
-  ctx.fillStyle = b.hp <= 1 ? '#e86f75' : '#7fe0b0'
-  ctx.fillRect(x - barW / 2, barY, barW * Math.max(0, b.hp / b.maxHp), 5)
-  ctx.strokeStyle = '#f1fbff'
-  ctx.lineWidth = 1
-  ctx.strokeRect(x - barW / 2, barY, barW, 5)
 }
 
 function draw(alpha = 1) {
@@ -992,7 +1132,7 @@ function draw(alpha = 1) {
   for (const e of s.enemies) {
     const enemyPosition = renderPosition(e, alpha)
     if (e.attackWindup > 0) {
-      const target = findEnemyTarget(e, e.attackTarget)
+      const target = findEnemyTarget(e.attackTarget)
       if (target) {
         ctx.strokeStyle = '#efb45f'
         ctx.lineWidth = 2
@@ -1025,9 +1165,20 @@ function draw(alpha = 1) {
   ctx.fill()
   ctx.strokeStyle = '#7da6b5'
   ctx.stroke()
+  ctx.save()
+  ctx.translate(playerPosition.x, playerPosition.y - 7)
+  ctx.rotate(Math.atan2(p.faceY, p.faceX))
   ctx.fillStyle = '#263745'
-  ctx.fillRect(playerPosition.x - 5, playerPosition.y - 11, 3, 3)
-  ctx.fillRect(playerPosition.x + 3, playerPosition.y - 11, 3, 3)
+  ctx.fillRect(1, -4, 3, 3)
+  ctx.fillRect(1, 2, 3, 3)
+  ctx.fillStyle = '#ed9a4c'
+  ctx.beginPath()
+  ctx.moveTo(4, -1.5)
+  ctx.lineTo(12, 0)
+  ctx.lineTo(4, 1.5)
+  ctx.closePath()
+  ctx.fill()
+  ctx.restore()
   ctx.globalAlpha = 1
 }
 
@@ -1047,17 +1198,13 @@ function frame(t) {
   requestAnimationFrame(frame)
 }
 
-document.querySelector('#start').addEventListener('click', () => {
-  if (s.mode === 'title') begin()
-  else reset()
-})
-
 canvas.addEventListener('pointerdown', e => {
-  if (e.button !== 0 || s.mode !== 'play' || s.mouseHeld) return
+  if (e.button !== 0 || s.mode !== 'play' || s.mouseHeld || s.pendingThrow) return
   e.preventDefault()
   const point = pointerPosition(e)
   s.mouseHeld = true
   s.rollSpawned = false
+  s.rollBlocked = false
   s.rollPointerId = e.pointerId
   s.cursorX = point.x
   s.cursorY = point.y
@@ -1091,8 +1238,12 @@ window.addEventListener('keydown', e => {
   if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault()
   keys.add(k)
   if (k === 'enter' && s.mode === 'title') begin()
-  if (k === 'r' && s.mode !== 'play') reset()
-  if (s.mode === 'upgrade' && (k === '1' || k === '2')) chooseUpgrade(() => k === '1' ? s.damage++ : s.p.hp = Math.min(7, s.p.hp + 2))
+  if (k === 'r' && (s.mode === 'won' || s.mode === 'lost')) {
+    const replaySeed = s.seed
+    reset(replaySeed)
+    begin()
+  } else if (k === 'r' && s.mode !== 'play') reset()
+  if (s.mode === 'upgrade' && ['1', '2', '3'].includes(k)) chooseUpgrade(Number(k) - 1)
 })
 
 window.addEventListener('keyup', e => {
