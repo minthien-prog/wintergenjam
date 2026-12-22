@@ -5,6 +5,17 @@ const urls = import.meta.glob('./assets/sprites/enemies/*.png', {
 })
 
 const sheets = {}
+const octantNames = ['right', 'down-right', 'down', 'down-left', 'left', 'up-left', 'up', 'up-right']
+const DIRECTIONS_5ROW = {
+  down: { row: 0, flipX: false },
+  'down-right': { row: 1, flipX: false },
+  right: { row: 2, flipX: false },
+  'up-right': { row: 3, flipX: false },
+  up: { row: 4, flipX: false },
+  'up-left': { row: 3, flipX: true },
+  left: { row: 2, flipX: true },
+  'down-left': { row: 1, flipX: true }
+}
 
 export async function loadEnemySprites() {
   await Promise.all(Object.entries(atlas).map(async ([id, spec]) => {
@@ -21,15 +32,23 @@ export async function loadEnemySprites() {
   }))
 }
 
-export function hasEnemySprite(type) {
-  return Boolean(sheets[type] && atlas[type])
+function selectDirection(e, spec) {
+  const fx = e.faceX ?? 1
+  const fy = e.faceY ?? 0
+  if ((spec.rows || 1) >= 5) {
+    const octant = Math.round(Math.atan2(fy, fx) * 4 / Math.PI)
+    const dir = octantNames[(octant + 8) % 8]
+    return (spec.directions || DIRECTIONS_5ROW)[dir]
+  }
+  return { row: 0, flipX: fx < 0 }
 }
 
-function selectFrame(e, spec) {
-  const frames = spec.frames
-  if (e.attackAnim > 0 || e.chargeState || e.leapState) return frames.attack[0]
-  if (e.attackWindup > 0) return frames.windup[0]
-  if (e.walking) {
+function selectColumn(e, spec) {
+  const frames = spec.frames || { idle: [0], walk: [1, 2], windup: [3], attack: [4] }
+  const state = e.animState || 'idle'
+  if (state === 'attack') return frames.attack[0]
+  if (state === 'windup') return frames.windup[0]
+  if (state === 'walk') {
     const walk = frames.walk
     const stepMs = e.boss ? 210 : 175
     return walk[Math.floor((e.animMs || 0) / stepMs) % walk.length]
@@ -42,17 +61,16 @@ export function drawEnemySprite(ctx, e, position) {
   const sheet = sheets[e.type]
   if (!spec || !sheet) return false
 
-  const frame = selectFrame(e, spec)
+  const col = selectColumn(e, spec)
+  const { row, flipX } = selectDirection(e, spec)
   const { frameWidth: w, frameHeight: h, pivotPx, scale } = spec
-  const flipX = (e.faceX ?? 1) < 0
   const feetY = e.r * 0.72
-  const liftY = e.leapZ || 0
+  const liftY = (e.airborne || 0) * 44
   const shadowScale = Math.max(0.45, 1 - liftY / 90)
 
   ctx.save()
   ctx.translate(position.x, position.y + feetY)
 
-  // Ground contact shadow stays anchored on the floor during leaps.
   ctx.fillStyle = e.boss ? 'rgba(39,29,48,.28)' : 'rgba(45,50,83,.20)'
   ctx.beginPath()
   ctx.ellipse(0, 0, e.r * 0.92 * shadowScale, Math.max(3.5, e.r * 0.32 * shadowScale), 0, 0, Math.PI * 2)
@@ -67,8 +85,23 @@ export function drawEnemySprite(ctx, e, position) {
   ctx.imageSmoothingQuality = 'high'
   if (e.flash > 0) {
     ctx.filter = 'brightness(2.4) saturate(0.25)'
+  } else if (e.healFlash > 0) {
+    ctx.filter = 'brightness(1.25) hue-rotate(-30deg)'
   }
-  ctx.drawImage(sheet, frame * w, 0, w, h, -pivotPx.x, -pivotPx.y, w, h)
+  ctx.drawImage(sheet, col * w, row * h, w, h, -pivotPx.x, -pivotPx.y, w, h)
   ctx.restore()
+
+  // Keep HP pips readable above multi-HP non-boss enemies
+  if (!e.boss && e.maxHp > 1) {
+    const pipW = 5
+    const gap = 2
+    const totalW = e.maxHp * pipW + (e.maxHp - 1) * gap
+    const startX = position.x - totalW / 2
+    const barY = position.y - e.r - 12 - liftY
+    for (let i = 0; i < e.maxHp; i++) {
+      ctx.fillStyle = i < e.hp ? '#e45858' : 'rgba(39,29,48,.35)'
+      ctx.fillRect(startX + i * (pipW + gap), barY, pipW, 3)
+    }
+  }
   return true
 }

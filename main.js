@@ -4,6 +4,7 @@ import { UPGRADES } from './upgrades.js'
 import { createRandomSeed, createSeededRandom, shuffleWithRng } from './random.js'
 import { drawEnemyWarnings, drawHazards } from './enemy-fx.js'
 import { drawBossBar, drawEnemyFallback, hurtEnemy as applyEnemyHit, spawnWaveEnemies, updateEnemies as stepEnemies, updateHazards } from './enemy-ai.js'
+import { drawEnemySprite, loadEnemySprites } from './enemy-sprites.js'
 
 const canvas = document.querySelector('#game')
 const ctx = canvas.getContext('2d')
@@ -1017,7 +1018,9 @@ function drawBall(b, position) {
 }
 
 function drawEnemy(ctx, e, pos, alpha) {
-  drawEnemyFallback(ctx, e, pos, alpha)
+  if (!drawEnemySprite(ctx, e, pos)) {
+    drawEnemyFallback(ctx, e, pos, alpha)
+  }
 }
 
 function draw(alpha = 1) {
@@ -1155,7 +1158,7 @@ window.addEventListener('blur', () => {
   cancelRoll()
 })
 reset()
-loadCandle().then(() => {
+Promise.all([loadCandle(), loadEnemySprites()]).then(() => {
   spritesReady = true
   const start = document.querySelector('#start')
   start.disabled = false
