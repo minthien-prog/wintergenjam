@@ -1,1 +1,122 @@
-{}
+{
+  "snap": {
+    "file": "snip.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 222 },
+    "scale": 0.23,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "ram": {
+    "file": "snowplow.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 232 },
+    "scale": 0.29,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "quill": {
+    "file": "nib.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 233 },
+    "scale": 0.25,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "bell": {
+    "file": "belfry.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 239 },
+    "scale": 0.30,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "jack": {
+    "file": "jackfrost.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 237 },
+    "scale": 0.25,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "broom": {
+    "file": "briar.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 234 },
+    "scale": 0.26,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "piper": {
+    "file": "fanfare.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 238 },
+    "scale": 0.26,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "kettle": {
+    "file": "boilover.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 223 },
+    "scale": 0.27,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "rook": {
+    "file": "rook.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 230 },
+    "scale": 0.29,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "moth": {
+    "file": "darning-moth.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 234 },
+    "scale": 0.25,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "matron": {
+    "file": "midnight-matron.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 244 },
+    "scale": 0.36,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  },
+  "stag": {
+    "file": "king-winter.png",
+    "columns": 5,
+    "rows": 5,
+    "frameWidth": 250.8,
+    "frameHeight": 250.8,
+    "pivotPx": { "x": 125.4, "y": 239 },
+    "scale": 0.39,
+    "frames": { "idle": [0], "walk": [1, 2], "windup": [3], "attack": [4] }
+  }
+}

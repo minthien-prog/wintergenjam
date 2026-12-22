@@ -85,11 +85,25 @@ export function drawEnemySprite(ctx, e, position) {
   ctx.imageSmoothingQuality = 'high'
   if (e.flash > 0) {
     ctx.filter = 'brightness(2.4) saturate(0.25)'
+  } else if (e.shieldFlash > 0) {
+    ctx.filter = 'brightness(1.55) saturate(1.4)'
   } else if (e.healFlash > 0) {
     ctx.filter = 'brightness(1.25) hue-rotate(-30deg)'
   }
   ctx.drawImage(sheet, col * w, row * h, w, h, -pivotPx.x, -pivotPx.y, w, h)
   ctx.restore()
+
+  // Subtle front shield arc flash when Rook deflects a frontal snowball
+  if (e.type === 'rook' && e.shieldFlash > 0) {
+    const aim = Math.atan2(e.faceY ?? 0, e.faceX ?? 1)
+    ctx.save()
+    ctx.strokeStyle = `rgba(182, 236, 255, ${Math.min(1, e.shieldFlash * 4)})`
+    ctx.lineWidth = 4
+    ctx.beginPath()
+    ctx.arc(position.x, position.y, e.r + 6, aim - 0.95, aim + 0.95)
+    ctx.stroke()
+    ctx.restore()
+  }
 
   // Keep HP pips readable above multi-HP non-boss enemies
   if (!e.boss && e.maxHp > 1) {
