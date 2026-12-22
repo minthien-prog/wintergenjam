@@ -39,7 +39,9 @@ let s
 function reset() {
   s = {
     p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 1, faceY: 0 },
-    balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [], shiftSpawned: false,
+    balls: [], nextBallId: 1, enemies: [], walls: [], snowMarks: [],
+    mouseHeld: false, rollSpawned: false, rollBallId: null, rollPointerId: null,
+    cursorX: W / 2, cursorY: H / 2,
     gripBallId: null, gripNx: 1, gripNy: 0, gripGapTime: 0,
     room: 0, roomName: '', wave: 1, kills: 0, mode: 'title',
     upgraded: false, damage: 0
@@ -49,9 +51,9 @@ function reset() {
   setRoom(0)
   overlay.hidden = false
   document.querySelector('#title').textContent = 'Roll it. Ram them.'
-  document.querySelector('#message').textContent = 'Move while holding Shift on fresh snow to roll up one tiny ball beneath your feet. Release and hold Shift again to make another (up to five). Stay close and keep moving to grip, steer, and grow a ball; release Shift to let it coast. Press Space beside a ball to punch-launch it. Enemies attack you and your balls; packed snow slowly returns.'
+  document.querySelector('#message').textContent = 'Hold the left mouse button while moving over fresh snow to roll up one tiny ball beneath your feet. Stay close and keep moving to grip, steer, and grow it. Release the mouse to shoot the ball toward your cursor. Bigger balls hit harder and slow you down while you push them. You can have up to five balls in play.'
   document.querySelector('#start').textContent = 'Start run'
-  hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
   hud()
 }
 
@@ -135,7 +137,8 @@ function spawnBall() {
     hp: 3, maxHp: 3, vx: 0, vy: 0, rotation: 0,
     punched: false, rolling: false, hitCooldown: 0
   })
-  s.gripBallId = s.nextBallId - 1
+  s.rollBallId = s.nextBallId - 1
+  s.gripBallId = s.rollBallId
   s.gripNx = p.faceX
   s.gripNy = p.faceY
   s.gripGapTime = 0
@@ -145,6 +148,7 @@ function spawnBall() {
 
 function setRoom(index) {
   if (!s) return
+  cancelRoll()
   const layout = ROOM_LAYOUTS[index % ROOM_LAYOUTS.length]
   s.room = index % ROOM_LAYOUTS.length
   s.roomName = layout.name
@@ -227,7 +231,7 @@ function resolveArenaBounds(body, r, bounce = 0) {
 function hud() {
   waveUI.textContent = `${Math.min(s.wave, 3)} / 3`
   healthUI.textContent = '♥ '.repeat(Math.max(0, s.p.hp)).trim() || 'Melted'
-  if (!s.balls.length) sizeUI.textContent = 'Shift to roll'
+  if (!s.balls.length) sizeUI.textContent = 'Hold mouse to roll'
   else {
     const largest = Math.max(...s.balls.map(b => b.size))
     sizeUI.textContent = `${s.balls.length} · ${Math.round(largest)} max`
@@ -435,11 +439,12 @@ function begin() {
   if (s.mode !== 'title') return
   s.mode = 'play'
   overlay.hidden = true
-  hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
   spawn()
 }
 
 function finish(mode, title, message, button) {
+  cancelRoll()
   s.mode = mode
   overlay.hidden = false
   document.querySelector('#title').textContent = title
@@ -473,27 +478,81 @@ function chooseUpgrade(apply) {
   s.upgraded = true
   overlay.hidden = true
   spawn()
-  hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
   hud()
 }
 
-function punchBall() {
-  const candidates = s.balls.filter(b => !b.punched && Math.hypot(b.x - s.p.x, b.y - s.p.y) <= PLAYER_RADIUS + b.size + 48)
+function closestTouchableBall(extra = 4) {
+  const candidates = s.balls.filter(b => !b.punched && lineClear(s.p.x, s.p.y, b.x, b.y) &&
+    Math.hypot(b.x - s.p.x, b.y - s.p.y) <= PLAYER_RADIUS + b.size + extra)
   candidates.sort((a, b) => Math.hypot(a.x - s.p.x, a.y - s.p.y) - Math.hypot(b.x - s.p.x, b.y - s.p.y))
-  const b = candidates[0]
-  if (!b) return
+  return candidates[0] || null
+}
+
+function gripBall(b) {
+  s.rollBallId = b.id
+  s.rollSpawned = true
+  s.gripBallId = b.id
+  s.gripGapTime = 0
   const dx = b.x - s.p.x
   const dy = b.y - s.p.y
   const d = Math.hypot(dx, dy) || 1
+  s.gripNx = dx / d
+  s.gripNy = dy / d
+  hint.textContent = `${s.roomName} · grip engaged · release mouse to shoot at cursor`
+}
+
+function shootBallAt(ballId, cursorX, cursorY) {
+  const b = s.balls.find(ball => ball.id === ballId && !ball.punched)
+  if (!b) return
+  const dx = cursorX - b.x
+  const dy = cursorY - b.y
+  const d = Math.hypot(dx, dy)
+  const dirX = d > 1 ? dx / d : s.p.faceX
+  const dirY = d > 1 ? dy / d : s.p.faceY
   const speed = Math.max(210, 420 - b.size * 3.2)
   if (s.gripBallId === b.id) {
     s.gripBallId = null
     s.gripGapTime = 0
   }
+  if (s.rollBallId === b.id) s.rollBallId = null
   b.punched = true
   b.rolling = false
-  b.vx = dx / d * speed
-  b.vy = dy / d * speed
+  b.vx = dirX * speed
+  b.vy = dirY * speed
+}
+
+function pointerPosition(event) {
+  const rect = canvas.getBoundingClientRect()
+  const scaleX = W / (rect.width || W)
+  const scaleY = H / (rect.height || H)
+  return {
+    x: Math.max(0, Math.min(W, (event.clientX - rect.left) * scaleX)),
+    y: Math.max(0, Math.min(H, (event.clientY - rect.top) * scaleY))
+  }
+}
+
+function cancelRoll() {
+  if (!s) return
+  s.mouseHeld = false
+  s.rollSpawned = false
+  s.rollBallId = null
+  s.rollPointerId = null
+  s.gripBallId = null
+  s.gripGapTime = 0
+}
+
+function releaseRoll(cursorX, cursorY, fire = true) {
+  if (!s.mouseHeld) return
+  const ballId = s.rollBallId
+  s.mouseHeld = false
+  s.rollSpawned = false
+  s.rollPointerId = null
+  s.rollBallId = null
+  s.gripBallId = null
+  s.gripGapTime = 0
+  if (fire && s.mode === 'play' && ballId != null) shootBallAt(ballId, cursorX, cursorY)
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
 }
 
 function snowAt(x, y) {
@@ -571,6 +630,7 @@ function removeBall(b) {
     s.gripBallId = null
     s.gripGapTime = 0
   }
+  if (s.rollBallId === b.id) s.rollBallId = null
   s.balls = s.balls.filter(ball => ball !== b)
 }
 
@@ -579,23 +639,17 @@ function updateBalls(dt, pushing) {
   if (!pushing) {
     s.gripBallId = null
     s.gripGapTime = 0
-  } else if (!s.balls.some(b => b.id === s.gripBallId && !b.punched)) {
+  } else if (s.rollBallId != null && !s.balls.some(b => b.id === s.rollBallId && !b.punched)) {
+    s.rollBallId = null
     s.gripBallId = null
     s.gripGapTime = 0
   }
   if (pushing && s.gripBallId == null) {
-    const nearby = s.balls
-      .filter(b => !b.punched && lineClear(s.p.x, s.p.y, b.x, b.y) &&
-        Math.hypot(b.x - s.p.x, b.y - s.p.y) <= PLAYER_RADIUS + b.size + 4)
-      .sort((a, b) => Math.hypot(a.x - s.p.x, a.y - s.p.y) - Math.hypot(b.x - s.p.x, b.y - s.p.y))[0]
-    if (nearby) {
-      s.gripBallId = nearby.id
-      s.gripGapTime = 0
-      const d = Math.hypot(nearby.x - s.p.x, nearby.y - s.p.y) || 1
-      s.gripNx = (nearby.x - s.p.x) / d
-      s.gripNy = (nearby.y - s.p.y) / d
-      hint.textContent = `${s.roomName} · grip engaged · stay close to steer · release Shift to coast`
-    }
+    const nearby = s.rollBallId != null
+      ? s.balls.find(b => b.id === s.rollBallId && !b.punched &&
+        lineClear(s.p.x, s.p.y, b.x, b.y) && Math.hypot(b.x - s.p.x, b.y - s.p.y) <= PLAYER_RADIUS + b.size + 8)
+      : closestTouchableBall(4)
+    if (nearby) gripBall(nearby)
   }
   for (const b of s.balls) {
     b.rolling = false
@@ -655,7 +709,7 @@ function updateBalls(dt, pushing) {
         if (s.gripGapTime > 0.12) {
           s.gripBallId = null
           s.gripGapTime = 0
-          hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
+          hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
         }
       }
       const normalBlend = 1 - Math.exp(-16 * dt)
@@ -758,11 +812,21 @@ function update(dt) {
   const dx = Number(keys.has('d') || keys.has('arrowright')) - Number(keys.has('a') || keys.has('arrowleft'))
   const dy = Number(keys.has('s') || keys.has('arrowdown')) - Number(keys.has('w') || keys.has('arrowup'))
   const len = Math.hypot(dx, dy) || 1
-  const targetVx = dx ? dx / len * PLAYER_MAX_SPEED : 0
-  const targetVy = dy ? dy / len * PLAYER_MAX_SPEED : 0
+  const activeBall = s.mouseHeld && s.gripBallId === s.rollBallId
+    ? s.balls.find(b => b.id === s.rollBallId && !b.punched)
+    : null
+  const speedScale = activeBall ? Math.max(0.58, Math.pow(activeBall.size / 5, -0.25)) : 1
+  const maxSpeed = PLAYER_MAX_SPEED * speedScale
+  const targetVx = dx ? dx / len * maxSpeed : 0
+  const targetVy = dy ? dy / len * maxSpeed : 0
   const acceleration = dx || dy ? PLAYER_ACCEL : PLAYER_BRAKE
   p.vx = approach(p.vx, targetVx, acceleration * dt)
   p.vy = approach(p.vy, targetVy, acceleration * dt)
+  const currentSpeed = Math.hypot(p.vx, p.vy)
+  if (currentSpeed > maxSpeed) {
+    p.vx *= maxSpeed / currentSpeed
+    p.vy *= maxSpeed / currentSpeed
+  }
   const oldX = p.x
   const oldY = p.y
   p.x += p.vx * dt
@@ -771,15 +835,19 @@ function update(dt) {
   resolveArenaBounds(p, PLAYER_RADIUS)
   if (dx || dy) { p.faceX = dx / len; p.faceY = dy / len }
   const playerMove = Math.hypot(p.x - oldX, p.y - oldY)
-  if (keys.has('shift') && !s.shiftSpawned && playerMove > 0.25 && snowAt(p.x, p.y) > 0.12) {
-    s.shiftSpawned = true
-    spawnBall()
+  if (s.mouseHeld && s.rollBallId == null && playerMove > 0.25) {
+    const nearby = closestTouchableBall(4)
+    if (nearby) gripBall(nearby)
+    else if (!s.rollSpawned && snowAt(p.x, p.y) > 0.12) {
+      s.rollSpawned = true
+      spawnBall()
+    }
   }
   p.inv = Math.max(0, p.inv - dt)
 
   updateEnemies(dt)
   if (s.mode !== 'play') return
-  updateBalls(dt, keys.has('shift'))
+  updateBalls(dt, s.mouseHeld)
   if (!s.enemies.length) {
     if (s.wave >= 3) finish('won', 'Snowman survives!', 'Three waves down. Your snowballs did the job.', 'Play again')
     else finish('upgrade', 'Wave clear', 'Choose a modifier: Packed Snow (more damage) or Cold Core (+2 heat).', 'Choose modifier')
@@ -816,7 +884,7 @@ function drawBall(b, alpha = 1) {
   ctx.save()
   ctx.translate(x, y)
   ctx.rotate(b.rotation)
-  if (s.gripBallId === b.id && keys.has('shift')) {
+  if (s.gripBallId === b.id && s.mouseHeld) {
     ctx.strokeStyle = 'rgba(46, 130, 157, .55)'
     ctx.lineWidth = 2
     ctx.beginPath()
@@ -942,17 +1010,44 @@ document.querySelector('#start').addEventListener('click', () => {
   else reset()
 })
 
+canvas.addEventListener('pointerdown', e => {
+  if (e.button !== 0 || s.mode !== 'play' || s.mouseHeld) return
+  e.preventDefault()
+  const point = pointerPosition(e)
+  s.mouseHeld = true
+  s.rollSpawned = false
+  s.rollPointerId = e.pointerId
+  s.cursorX = point.x
+  s.cursorY = point.y
+  try { canvas.setPointerCapture(e.pointerId) } catch {}
+  const nearby = closestTouchableBall(8)
+  if (nearby) gripBall(nearby)
+})
+
+window.addEventListener('pointerup', e => {
+  if (!s.mouseHeld || s.rollPointerId !== e.pointerId) return
+  const point = pointerPosition(e)
+  s.cursorX = point.x
+  s.cursorY = point.y
+  releaseRoll(point.x, point.y)
+})
+
+window.addEventListener('pointercancel', e => {
+  if (!s.mouseHeld || s.rollPointerId !== e.pointerId) return
+  cancelRoll()
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+})
+
+canvas.addEventListener('lostpointercapture', e => {
+  if (!s.mouseHeld || s.rollPointerId !== e.pointerId) return
+  cancelRoll()
+  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to shoot at cursor`
+})
+
 window.addEventListener('keydown', e => {
   const k = e.key.toLowerCase()
-  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault()
-  const freshPress = !keys.has(k)
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault()
   keys.add(k)
-  if (k === 'shift' && freshPress && s.mode === 'play') {
-    s.shiftSpawned = false
-    s.gripBallId = null
-    s.gripGapTime = 0
-  }
-  if (k === ' ' && freshPress && s.mode === 'play') punchBall()
   if (k === 'enter' && s.mode === 'title') begin()
   if (k === 'r' && s.mode !== 'play') reset()
   if (s.mode === 'upgrade' && (k === '1' || k === '2')) chooseUpgrade(() => k === '1' ? s.damage++ : s.p.hp = Math.min(7, s.p.hp + 2))
@@ -961,18 +1056,10 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => {
   const k = e.key.toLowerCase()
   keys.delete(k)
-  if (k === 'shift') {
-    s.shiftSpawned = false
-    s.gripBallId = null
-    s.gripGapTime = 0
-    hint.textContent = `${s.roomName} · Shift grip & roll · Space punch`
-  }
 })
 window.addEventListener('blur', () => {
   keys.clear()
-  s.shiftSpawned = false
-  s.gripBallId = null
-  s.gripGapTime = 0
+  cancelRoll()
 })
 reset()
 requestAnimationFrame(frame)
