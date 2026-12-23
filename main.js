@@ -1,10 +1,10 @@
 import { ROOM_LAYOUTS } from './rooms.js'
-import { ballContact, drawCandle, drawCandleCutscene, loadCandle, makeThrow, playerPose, throwKind } from './candle.js'
+import { ballContact, drawCandle, drawCandleCutscene, getCandleAssetCount, loadCandle, makeThrow, playerPose, throwKind } from './candle.js'
 import { UPGRADES } from './upgrades.js'
 import { createRandomSeed, createSeededRandom, shuffleWithRng } from './random.js'
 import { drawEnemyWarnings, drawHazards } from './enemy-fx.js'
 import { applySnowballAoe, drawBossBar, drawEnemyFallback, hurtEnemy as applyEnemyHit, spawnWaveEnemies, updateEnemies as stepEnemies, updateHazards } from './enemy-ai.js'
-import { drawEnemySprite, loadEnemySprites } from './enemy-sprites.js'
+import { drawEnemySprite, getEnemySpriteCount, loadEnemySprites } from './enemy-sprites.js'
 import {
   createSnowField,
   snowAt as sampleSnowAt,
@@ -54,7 +54,7 @@ import {
   playUpgrade,
   playWaveClear
 } from './audio.js'
-import { createCutscenePlayer, CUTSCENES } from './cutscenes.js'
+import { createCutscenePlayer, CUTSCENES, getCutsceneCgCount, preloadCutsceneCgs } from './cutscenes.js'
 
 const canvas = document.querySelector('#game')
 const ctx = canvas.getContext('2d')
@@ -2956,7 +2956,36 @@ window.addEventListener('blur', () => {
   cancelRoll()
 })
 reset()
-Promise.all([loadCandle(), loadEnemySprites()]).then(() => {
+const loadingScreen = document.querySelector('#loading-screen')
+const loadingBarFill = document.querySelector('#loading-bar-fill')
+const loadingStatus = document.querySelector('#loading-status')
+const totalAssets = Math.max(1, getCandleAssetCount() + getEnemySpriteCount() + getCutsceneCgCount() + (firstTitleBg ? 1 : 0))
+let loadedAssets = 0
+function onAssetLoaded() {
+  loadedAssets = Math.min(totalAssets, loadedAssets + 1)
+  const pct = Math.min(100, Math.round((loadedAssets / totalAssets) * 100))
+  if (loadingBarFill) loadingBarFill.style.width = `${pct}%`
+  if (loadingStatus) loadingStatus.textContent = `Loading… ${pct}%`
+}
+function preloadTitleBg(url, onItemDone) {
+  if (!url) return Promise.resolve()
+  const img = new Image()
+  img.src = url
+  return (img.decode ? img.decode() : new Promise((resolve, reject) => {
+    img.onload = resolve
+    img.onerror = reject
+  })).catch(() => {}).finally(() => {
+    if (onItemDone) onItemDone()
+  })
+}
+Promise.all([
+  loadCandle(onAssetLoaded),
+  loadEnemySprites(onAssetLoaded),
+  preloadCutsceneCgs(onAssetLoaded),
+  preloadTitleBg(firstTitleBg, onAssetLoaded)
+]).then(() => {
+  if (loadingBarFill) loadingBarFill.style.width = '100%'
+  if (loadingStatus) loadingStatus.textContent = 'Ready'
   spritesReady = true
   if (titleStartBtn) {
     titleStartBtn.disabled = false
@@ -2968,7 +2997,12 @@ Promise.all([loadCandle(), loadEnemySprites()]).then(() => {
     start.textContent = 'Start run'
   }
   requestAnimationFrame(frame)
+  if (loadingScreen) {
+    loadingScreen.classList.add('is-ready')
+    setTimeout(() => { loadingScreen.hidden = true }, 420)
+  }
 }).catch(error => {
   console.error(error)
+  if (loadingStatus) loadingStatus.textContent = 'Failed to load assets. Please reload.'
   if (titleStartBtn) titleStartBtn.textContent = 'Reload to retry'
 })

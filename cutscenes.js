@@ -4,6 +4,32 @@ const cgUrls = import.meta.glob('./assets/cgs/*.{png,jpg,jpeg,webp}', {
   import: 'default'
 })
 
+const decodedCgCache = []
+
+export function getCutsceneCgCount() {
+  return Object.keys(cgUrls).length
+}
+
+export async function preloadCutsceneCgs(onItemDone) {
+  const entries = Object.entries(cgUrls)
+  await Promise.all(entries.map(async ([key, url]) => {
+    if (!url) {
+      if (typeof onItemDone === 'function') onItemDone()
+      return
+    }
+    const img = new Image()
+    img.src = url
+    try {
+      await img.decode()
+      decodedCgCache.push(img)
+    } catch (error) {
+      console.warn('Could not decode cutscene CG:', key, error)
+    } finally {
+      if (typeof onItemDone === 'function') onItemDone()
+    }
+  }))
+}
+
 function resolveCgUrl(cg) {
   if (!cg || typeof cg !== 'string') return ''
   const trimmed = cg.trim()

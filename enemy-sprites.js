@@ -17,10 +17,17 @@ const DIRECTIONS_5ROW = {
   'down-left': { row: 1, flipX: true }
 }
 
-export async function loadEnemySprites() {
+export function getEnemySpriteCount() {
+  return Object.keys(atlas).length
+}
+
+export async function loadEnemySprites(onItemDone) {
   await Promise.all(Object.entries(atlas).map(async ([id, spec]) => {
     const url = urls['./assets/sprites/enemies/' + spec.file]
-    if (!url) return
+    if (!url) {
+      if (typeof onItemDone === 'function') onItemDone()
+      return
+    }
     const image = new Image()
     image.src = url
     try {
@@ -28,6 +35,8 @@ export async function loadEnemySprites() {
       sheets[id] = image
     } catch (error) {
       console.warn('Could not decode enemy atlas:', id, error)
+    } finally {
+      if (typeof onItemDone === 'function') onItemDone()
     }
   }))
 }

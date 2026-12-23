@@ -10,16 +10,29 @@ const scale = 0.21
 const feetY = 15
 const directions = ['right', 'down-right', 'down', 'down-left', 'left', 'up-left', 'up', 'up-right']
 
-export async function loadCandle() {
+export function getCandleAssetCount() {
+  return Object.keys(atlas.animations).length + 1
+}
+
+export async function loadCandle(onItemDone) {
   const entries = Object.entries(atlas.animations).map(([key, clip]) => [key, clip.file])
   entries.push(['cutscene', cutsceneAtlas.file])
   await Promise.all(entries.map(async ([key, file]) => {
     const src = urls['./assets/sprites/candle-girl/' + file]
-    if (!src) return
+    if (!src) {
+      if (typeof onItemDone === 'function') onItemDone()
+      return
+    }
     const image = new Image()
     image.src = src
-    await image.decode()
-    sheets[key] = image
+    try {
+      await image.decode()
+      sheets[key] = image
+    } catch (error) {
+      console.warn('Could not decode candle sheet:', key, error)
+    } finally {
+      if (typeof onItemDone === 'function') onItemDone()
+    }
   }))
 }
 
