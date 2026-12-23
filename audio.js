@@ -1,5 +1,5 @@
 // Zero-dependency Web Audio API procedural winter SFX & snow-roll synthesizer.
-import bgmUrl from './assets/audio/winters-breath.mp3'
+import bgmUrl from './assets/audio/the-candle-and-the-sparrow.mp3'
 
 const STORAGE_KEY = 'wintergenjam_muted'
 const VOLUME_STORAGE_KEY = 'wick_snow_volume'
