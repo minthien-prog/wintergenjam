@@ -11,7 +11,7 @@ for (const entry of readdirSync("dist", {recursive:true, withFileTypes:true})) {
 writeFileSync("wintergenjam.zip", zipSync(files))
 const built = unzipSync(readFileSync("wintergenjam.zip"))
 const html = new TextDecoder().decode(built["index.html"])
-assert(html.includes("<main>"))
+assert(html.includes("<main"))
 for (const [,url] of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
   assert(built[url.replace(/^\.\//, "")], "Missing asset " + url)
 }

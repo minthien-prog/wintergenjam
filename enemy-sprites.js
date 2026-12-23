@@ -40,7 +40,14 @@ function selectDirection(e, spec) {
     const dir = octantNames[(octant + 8) % 8]
     return (spec.directions || DIRECTIONS_5ROW)[dir]
   }
-  return { row: 0, flipX: fx < 0 }
+  if (Math.abs(fx) >= 0.08) {
+    e._lastFlipX = fx < 0
+  }
+  return { row: 0, flipX: e._lastFlipX ?? (fx < 0) }
+}
+
+function getWalkStepMs(e) {
+  return e.boss ? 350 : 280
 }
 
 function selectColumn(e, spec) {
@@ -50,7 +57,7 @@ function selectColumn(e, spec) {
   if (state === 'windup') return frames.windup[0]
   if (state === 'walk') {
     const walk = frames.walk
-    const stepMs = e.boss ? 190 : 155
+    const stepMs = getWalkStepMs(e)
     return walk[Math.floor((e.animMs || 0) / stepMs) % walk.length]
   }
   return frames.idle[0]
@@ -86,6 +93,20 @@ export function drawEnemySprite(ctx, e, position) {
   ctx.translate(0, -liftY)
   if (e.stun > 0) {
     ctx.translate(Math.sin(e.stun * 48) * 1.6, 0)
+  } else if ((e.animState || 'idle') === 'walk' && (e.airborne || 0) < 0.05) {
+    const speedMag = Math.hypot(e.vxRender || 0, e.vyRender || 0)
+    const hasRenderVel = typeof e.vxRender === 'number' && typeof e.vyRender === 'number'
+    const walkWeight = hasRenderVel
+      ? Math.min(1, speedMag / Math.max(e.speed || 60, 40))
+      : 1
+    if (walkWeight > 0.05) {
+      const stepMs = getWalkStepMs(e)
+      const walkPhase = ((e.animMs || 0) / stepMs) * (Math.PI * 0.5)
+      const bobY = Math.abs(Math.sin(walkPhase)) * 1.2 * walkWeight
+      const swayAngle = Math.sin(walkPhase) * 0.035 * walkWeight
+      ctx.translate(0, -bobY)
+      ctx.rotate(swayAngle)
+    }
   }
 
   ctx.scale(flipX ? -scale : scale, scale)
@@ -112,17 +133,75 @@ export function drawEnemySprite(ctx, e, position) {
     ctx.restore()
   }
 
-  // Keep HP pips readable above multi-HP non-boss enemies
-  if (!e.boss && e.maxHp > 1) {
-    const pipW = 5
-    const gap = 2
-    const totalW = e.maxHp * pipW + (e.maxHp - 1) * gap
-    const startX = position.x - totalW / 2
-    const barY = position.y - e.r - 12 - liftY
-    for (let i = 0; i < e.maxHp; i++) {
-      ctx.fillStyle = i < e.hp ? '#e45858' : 'rgba(39,29,48,.35)'
-      ctx.fillRect(startX + i * (pipW + gap), barY, pipW, 3)
+  // Crafted winter-storybook micro health bar for damaged or heavy/shield enemies
+  if (!e.boss && e.maxHp > 1 && (e.hp < e.maxHp || e.maxHp >= 4 || e.type === 'rook')) {
+    if (typeof e._displayHp !== 'number') e._displayHp = e.hp
+    if (e._displayHp > e.hp) {
+      e._displayHp = Math.max(e.hp, e._displayHp - Math.max(0.03, (e._displayHp - e.hp) * 0.14))
+    } else {
+      e._displayHp = e.hp
     }
+
+    const barW = Math.min(44, Math.max(24, 18 + e.maxHp * 4.5))
+    const barH = 5.5
+    const bx = position.x - barW / 2
+    const by = position.y - e.r - 15 - liftY
+    const radius = 3
+    const hpRatio = Math.max(0, Math.min(1, e.hp / e.maxHp))
+    const ghostRatio = Math.max(0, Math.min(1, e._displayHp / e.maxHp))
+
+    ctx.save()
+    // Subtle drop shadow
+    ctx.fillStyle = 'rgba(16, 12, 24, 0.45)'
+    ctx.beginPath()
+    ctx.roundRect(bx, by + 1, barW, barH, radius)
+    ctx.fill()
+
+    // Dark plum-ink pill capsule
+    ctx.fillStyle = '#22192c'
+    ctx.beginPath()
+    ctx.roundRect(bx, by, barW, barH, radius)
+    ctx.fill()
+
+    ctx.save()
+    ctx.beginPath()
+    ctx.roundRect(bx + 0.75, by + 0.75, barW - 1.5, barH - 1.5, radius - 0.5)
+    ctx.clip()
+
+    // Smooth damage-drain frost-white ghost bar
+    if (ghostRatio > hpRatio) {
+      ctx.fillStyle = 'rgba(225, 246, 255, 0.88)'
+      ctx.fillRect(bx + 0.75, by + 0.75, (barW - 1.5) * ghostRatio, barH - 1.5)
+    }
+
+    // Rich frost-crimson to rose gradient fill
+    if (hpRatio > 0) {
+      const grad = ctx.createLinearGradient(bx, by, bx + barW, by)
+      grad.addColorStop(0, '#c23552')
+      grad.addColorStop(1, '#f26d82')
+      ctx.fillStyle = grad
+      ctx.fillRect(bx + 0.75, by + 0.75, (barW - 1.5) * hpRatio, barH - 1.5)
+      ctx.fillStyle = 'rgba(255, 240, 245, 0.28)'
+      ctx.fillRect(bx + 0.75, by + 0.75, (barW - 1.5) * hpRatio, 1.5)
+    }
+
+    // Subtle segment ticks for enemies with maxHp <= 6
+    if (e.maxHp <= 6) {
+      ctx.fillStyle = 'rgba(22, 16, 32, 0.62)'
+      for (let i = 1; i < e.maxHp; i++) {
+        const tx = bx + (barW * i) / e.maxHp
+        ctx.fillRect(tx - 0.5, by + 0.75, 1, barH - 1.5)
+      }
+    }
+    ctx.restore()
+
+    // Crisp 1px ice-silver rim
+    ctx.strokeStyle = 'rgba(205, 232, 250, 0.45)'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.roundRect(bx, by, barW, barH, radius)
+    ctx.stroke()
+    ctx.restore()
   }
   return true
 }

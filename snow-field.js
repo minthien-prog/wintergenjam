@@ -1,50 +1,72 @@
 // Winter GenJam — 2D Snow Depth Heightfield & 3D-Shaded Snowball Renderer
 // Zero external dependencies, 60fps dirty-rect offscreen shading, storybook cel-art palette.
 
-const CELL_SIZE = 4
-const MAX_DEPTH = 1.48
+const CELL_SIZE = 2
+const TILE_SIZE = 16
+const MAX_DEPTH = 1.54
 const MIN_DEPTH = 0.0
 const BALL_IDLE_FADE_DELAY = 1.5
 const BALL_IDLE_FADE_DURATION = 3.5
+
+// Ground-contact alignment constants shared by drawSnowball and carveSnowPath callers
+export const SNOWBALL_CONTACT_Y_FACTOR = 0.30
+export const SNOWBALL_TRENCH_RADIUS_FACTOR = 0.88
+
+/**
+ * Compute the exact ground-contact position & trench radius for a rendered snowball
+ * so carved snow trenches align 1:1 with the snowball's visual footprint.
+ *
+ * @param {{x:number,y:number}} pos Rendered snowball center
+ * @param {number} radius Snowball visual radius (b.size)
+ * @returns {{x:number, y:number, radius:number}}
+ */
+export function getSnowballGroundContact(pos, radius) {
+  const r = Math.max(1.5, radius || 10)
+  return {
+    x: pos.x,
+    y: pos.y + r * SNOWBALL_CONTACT_Y_FACTOR,
+    radius: Math.max(6, r * SNOWBALL_TRENCH_RADIUS_FACTOR)
+  }
+}
 
 // NW winter daylight vector (normalized: light coming from top-left)
 const LIGHT_X = 0.72
 const LIGHT_Y = 0.69
 
-// Weather tuning profiles
+// Weather tuning profiles (faster natural snow accumulation & crisp frosty-ice floor)
 const WEATHER_PROFILES = {
   powderfall: {
-    baseOffset: 0.08,
-    driftAmp: 1.12,
-    refillRate: 0.048,
-    bermSettleRate: 0.032,
-    iceThreshold: 0.24,
-    sparkleDensity: 1.15,
-    gloss: 0.08,
-    groundDark: [111, 148, 171],   // #6f94ab
-    groundLight: [137, 173, 194]   // #89adc2
+    baseOffset: 0.09,
+    driftAmp: 1.18,
+    refillRate: 0.072,
+    bermSettleRate: 0.048,
+    iceThreshold: 0.27,
+    sparkleDensity: 1.2,
+    gloss: 0.10,
+    groundDark: [96, 137, 168],    // #6089a8 frosty-ice compacted floor
+    groundLight: [132, 170, 196]   // #84aac4
   },
   hard_crust: {
-    baseOffset: 0.0,
-    driftAmp: 1.0,
-    refillRate: 0.018,
-    bermSettleRate: 0.014,
-    iceThreshold: 0.26,
-    sparkleDensity: 0.9,
-    gloss: 0.22,
-    groundDark: [104, 140, 164],
-    groundLight: [134, 170, 191]
+    baseOffset: 0.02,
+    driftAmp: 1.06,
+    refillRate: 0.028,
+    bermSettleRate: 0.021,
+    iceThreshold: 0.29,
+    sparkleDensity: 0.95,
+    gloss: 0.25,
+    groundDark: [90, 129, 160],
+    groundLight: [128, 166, 192]
   },
   black_ice: {
-    baseOffset: -0.14,
-    driftAmp: 0.88,
-    refillRate: 0.013,
-    bermSettleRate: 0.016,
-    iceThreshold: 0.30,
-    sparkleDensity: 0.75,
-    gloss: 0.58,
-    groundDark: [56, 86, 108],     // darker glossy slate-ice
-    groundLight: [86, 122, 148]
+    baseOffset: -0.13,
+    driftAmp: 0.92,
+    refillRate: 0.020,
+    bermSettleRate: 0.023,
+    iceThreshold: 0.32,
+    sparkleDensity: 0.8,
+    gloss: 0.62,
+    groundDark: [52, 82, 106],     // darker glossy slate-ice
+    groundLight: [82, 118, 146]
   }
 }
 
@@ -102,7 +124,7 @@ function createNoise2D(rng) {
   }
 }
 
-// Deterministic cobblestone/flagstone pattern for exposed frozen ground
+// Deterministic cobblestone/flagstone + fine frosty ice-grain pattern for exposed ground
 function cobblestonePattern(x, y, noise) {
   const row = Math.floor(y / 14)
   const offsetX = (row & 1) * 9
@@ -116,8 +138,16 @@ function cobblestonePattern(x, y, noise) {
   const edge = Math.max(dx * dx, dy * dy)
   const stoneMask = 1 - smoothstep(0.68, 0.96, edge)
   const stoneTone = noise(Math.floor(gx) * 1.7 + 11.3, Math.floor(gy) * 1.7 + 5.1)
-  const crack = noise(x * 0.08 + 31.7, y * 0.08 + 19.4)
-  return clamp(stoneMask * (0.55 + stoneTone * 0.45) - (1 - stoneMask) * 0.25 + (crack - 0.5) * 0.14, 0, 1)
+  const crack = noise(x * 0.09 + 31.7, y * 0.09 + 19.4)
+  const iceGrain = noise(x * 0.32 + 7.1, y * 0.32 + 43.2)
+  return clamp(
+    stoneMask * (0.52 + stoneTone * 0.40) -
+    (1 - stoneMask) * 0.26 +
+    (crack - 0.5) * 0.16 +
+    (iceGrain - 0.5) * 0.14,
+    0,
+    1
+  )
 }
 
 function createOffscreenCanvas(cols, rows) {
@@ -137,11 +167,11 @@ function createOffscreenCanvas(cols, rows) {
 }
 
 function markDirtyRect(field, minX, minY, maxX, maxY) {
-  // Expand by 1 cell so finite-difference gradient neighbors re-shade seamlessly
-  const x0 = Math.max(0, minX - 1)
-  const y0 = Math.max(0, minY - 1)
-  const x1 = Math.min(field.cols - 1, maxX + 1)
-  const y1 = Math.min(field.rows - 1, maxY + 1)
+  // Expand by 2 cells so our 2-tap multi-scale gradient neighbors re-shade seamlessly
+  const x0 = Math.max(0, minX - 2)
+  const y0 = Math.max(0, minY - 2)
+  const x1 = Math.min(field.cols - 1, maxX + 2)
+  const y1 = Math.min(field.rows - 1, maxY + 2)
   if (!field.dirty) {
     field.dirty = true
     field.dirtyMinX = x0
@@ -153,6 +183,21 @@ function markDirtyRect(field, minX, minY, maxX, maxY) {
     if (y0 < field.dirtyMinY) field.dirtyMinY = y0
     if (x1 > field.dirtyMaxX) field.dirtyMaxX = x1
     if (y1 > field.dirtyMaxY) field.dirtyMaxY = y1
+  }
+}
+
+function markActiveTiles(field, minX, minY, maxX, maxY) {
+  const tx0 = Math.max(0, minX >> 4)
+  const ty0 = Math.max(0, minY >> 4)
+  const tx1 = Math.min(field.tileCols - 1, maxX >> 4)
+  const ty1 = Math.min(field.tileRows - 1, maxY >> 4)
+  const active = field.activeTiles
+  const tCols = field.tileCols
+  for (let ty = ty0; ty <= ty1; ty++) {
+    const row = ty * tCols
+    for (let tx = tx0; tx <= tx1; tx++) {
+      active[row + tx] = 1
+    }
   }
 }
 
@@ -171,6 +216,8 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
   const cols = Math.max(2, Math.ceil(width / cellSize))
   const rows = Math.max(2, Math.ceil(height / cellSize))
   const count = cols * rows
+  const tileCols = Math.ceil(cols / TILE_SIZE)
+  const tileRows = Math.ceil(rows / TILE_SIZE)
 
   const base = new Float32Array(count)
   const depth = new Float32Array(count)
@@ -178,6 +225,7 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
   const grain = new Float32Array(count)
   const iceTex = new Float32Array(count)
   const wallMask = new Uint8Array(count)
+  const activeTiles = new Uint8Array(tileCols * tileRows)
 
   const weatherId = resolveWeatherId(weather)
   const profile = WEATHER_PROFILES[weatherId]
@@ -194,22 +242,29 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
       const wx = (cx + 0.5) * cellSize
       const idx = cy * cols + cx
 
-      // Wind-rotated coordinates for anisotropic sculpted snowdrifts
+      // Wind-rotated coordinates for anisotropic sculpted snowdrifts & sastrugi ripples
       const rx = wx * cosW - wy * sinW
       const ry = wx * sinW + wy * cosW
 
-      const n1 = noise(rx / 155, ry / 105)          // broad winter drifts
-      const n2 = noise(rx / 64 + 17.3, ry / 42 + 8.1) // medium wind ridges
-      const n3 = noise(rx / 24 + 51.2, ry / 20 + 29.7) // fine snow ripples
+      const n1 = noise(rx / 155, ry / 100)            // broad wind-swept dunes
+      const n2 = noise(rx / 62 + 17.3, ry / 38 + 8.1) // sculpted medium drift ridges
+      const n3 = noise(rx / 26 + 51.2, ry / 14 + 29.7) // fine wind-ripple sastrugi
+      const ridge = 1 - Math.abs(n3 * 2 - 1)          // crisp sculpted ripple crest
+      const n4 = noise(wx / 11 + 3.7, wy / 11 + 61.9) // fine micro-undulation
 
-      let h = 0.84 + profile.baseOffset
-      h += ((n1 - 0.5) * 0.24 + (n2 - 0.5) * 0.13 + (n3 - 0.5) * 0.05) * profile.driftAmp
+      let h = 0.85 + profile.baseOffset
+      h += (
+        (n1 - 0.5) * 0.28 +
+        (n2 - 0.5) * 0.16 +
+        (ridge - 0.5) * 0.065 +
+        (n4 - 0.5) * 0.022
+      ) * profile.driftAmp
 
       // Gentle banked snow along arena edges
       const edgeDist = Math.min(wx, width - wx, edgeY)
-      if (edgeDist < 34) {
-        const t = 1 - edgeDist / 34
-        h += t * t * 0.22
+      if (edgeDist < 36) {
+        const t = 1 - edgeDist / 36
+        h += t * t * 0.24
       }
 
       // Banked snow along walls (deeper leeward drift on SE side)
@@ -221,23 +276,25 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
           inWall = true
           break
         }
+        // Quick reject outside 32px expanded wall box
+        if (wx < w.x - 32 || wx > w.x + w.w + 32 || wy < w.y - 32 || wy > w.y + w.h + 32) continue
         const nearX = clamp(wx, w.x, w.x + w.w)
         const nearY = clamp(wy, w.y, w.y + w.h)
         const dx = wx - nearX
         const dy = wy - nearY
         const distSq = dx * dx + dy * dy
-        if (distSq < 900) { // within 30px of wall
+        if (distSq < 1024) { // within 32px of wall
           const dist = Math.sqrt(distSq)
-          const falloff = 1 - dist / 30
-          const leeward = (dx > 0 || dy > 0) ? 1.25 : 0.82
-          const bank = falloff * falloff * 0.21 * leeward
+          const falloff = 1 - dist / 32
+          const leeward = (dx > 0 || dy > 0) ? 1.28 : 0.84
+          const bank = falloff * falloff * 0.23 * leeward
           if (bank > wallBank) wallBank = bank
         }
       }
 
       if (inWall) {
         wallMask[idx] = 1
-        h = 0.92
+        h = 0.94
       } else {
         h += wallBank
       }
@@ -251,7 +308,7 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
         }
       }
 
-      const clampedH = clamp(h, 0.08, 1.28)
+      const clampedH = clamp(h, 0.08, 1.32)
       base[idx] = clampedH
       depth[idx] = clampedH
       grain[idx] = (rng() - 0.5) * 2
@@ -259,8 +316,8 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
     }
   }
 
-  // Pre-seed crisp high-resolution snow sparkles (rendered over the heightfield)
-  const sparkleCount = Math.round(125 * profile.sparkleDensity)
+  // Pre-seed crisp high-resolution snow sparkles (micro-glints + rare 4-point frost stars)
+  const sparkleCount = Math.round(175 * profile.sparkleDensity)
   const sparkles = []
   for (let i = 0; i < sparkleCount; i++) {
     const sx = rng() * width
@@ -273,8 +330,10 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
       y: sy,
       cellIdx: cy * cols + cx,
       phase: rng() * Math.PI * 2,
-      speed: 1.4 + rng() * 2.2,
-      size: 1.0 + rng() * 1.15
+      speed: 1.3 + rng() * 2.4,
+      size: 0.9 + rng() * 1.15,
+      star: i % 5 === 0,
+      coolTint: i % 3 === 0
     })
   }
 
@@ -286,6 +345,8 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
     cellSize,
     cols,
     rows,
+    tileCols,
+    tileRows,
     walls,
     weatherId,
     base,
@@ -294,6 +355,7 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
     grain,
     iceTex,
     wallMask,
+    activeTiles,
     sparkles,
     canvas,
     ctx,
@@ -335,117 +397,131 @@ function flushDirtyRect(field) {
 
   for (let cy = minY; cy <= maxY; cy++) {
     const rowOff = cy * cols
-    const upOff = (cy > 0 ? cy - 1 : cy) * cols
-    const dnOff = (cy < rows - 1 ? cy + 1 : cy) * cols
+    const up1 = (cy > 0 ? cy - 1 : cy) * cols
+    const dn1 = (cy < rows - 1 ? cy + 1 : cy) * cols
+    const up2 = (cy > 1 ? cy - 2 : 0) * cols
+    const dn2 = (cy < rows - 2 ? cy + 2 : rows - 1) * cols
 
     for (let cx = minX; cx <= maxX; cx++) {
       const idx = rowOff + cx
       const h = depth[idx]
 
-      const hL = depth[rowOff + (cx > 0 ? cx - 1 : cx)]
-      const hR = depth[rowOff + (cx < cols - 1 ? cx + 1 : cx)]
-      const hU = depth[upOff + cx]
-      const hD = depth[dnOff + cx]
+      const xL1 = cx > 0 ? cx - 1 : cx
+      const xR1 = cx < cols - 1 ? cx + 1 : cx
+      const xL2 = cx > 1 ? cx - 2 : 0
+      const xR2 = cx < cols - 2 ? cx + 2 : cols - 1
 
-      // Finite-difference height gradient
-      const dx = (hR - hL) * 0.5
-      const dy = (hD - hU) * 0.5
+      const hL = depth[rowOff + xL1]
+      const hR = depth[rowOff + xR1]
+      const hU = depth[up1 + cx]
+      const hD = depth[dn1 + cx]
 
-      // Directional NW lighting:
-      // On NW wall of a trench: dx < 0, dy < 0 -> slopeLit < 0 (shadowed)
-      // On SE wall/berm of a trench: dx > 0, dy > 0 -> slopeLit > 0 (bright sunlit)
-      const slopeLit = (dx * LIGHT_X + dy * LIGHT_Y) * 7.8
+      // Multi-scale finite-difference height gradient (crisp 2px edges + smooth 4px drifts)
+      const dx1 = (hR - hL) * 0.5
+      const dy1 = (hD - hU) * 0.5
+      const dx2 = (depth[rowOff + xR2] - depth[rowOff + xL2]) * 0.25
+      const dy2 = (depth[dn2 + cx] - depth[up2 + cx]) * 0.25
+      const dx = dx1 * 0.68 + dx2 * 0.32
+      const dy = dy1 * 0.68 + dy2 * 0.32
 
-      // Concavity / convexity for ambient occlusion in trenches & crisp rim on berms
+      // Directional NW lighting (2px cell scale):
+      // NW inner trench wall: dx < 0, dy < 0 -> deep slate-blue shadow (#759ec0)
+      // SE inner rim / displaced snow berm: dx > 0, dy > 0 -> crisp sunlit #ffffff
+      const slopeLit = (dx * LIGHT_X + dy * LIGHT_Y) * 14.5
+
+      // Concavity / convexity for 2-step trench depth & overhanging white snow lip
       const laplacian = (hL + hR + hU + hD) * 0.25 - h
 
-      // Map lighting to snow palette:
-      //   recessed shadow #9fc1d6 (159, 193, 214)
-      //   shaded drift    #bfd9e9 (191, 217, 233)
-      //   mid snow        #e2f1f8 (226, 241, 248)
-      //   sunlit crest    #f7fcff (247, 252, 255)
-      //   berm highlight  #ffffff (255, 255, 255)
-      const heightTint = (h - 0.84) * 0.42
-      const ao = -laplacian * 2.8
-      const lit = clamp(0.52 + slopeLit * 0.48 + heightTint + ao, 0, 1)
+      // Map lighting to high-depth winter snow palette:
+      //   deep NW trench shadow #759ec0 (117, 158, 192)
+      //   shaded drift slope    #b4d3e6 (180, 211, 230)
+      //   mid snow              #e0f0f8 (224, 240, 248)
+      //   sunlit snow crest     #f6fbff (246, 251, 255)
+      //   overhanging lip/berm  #ffffff (255, 255, 255)
+      const heightTint = (h - 0.85) * 0.46
+      const ao = -laplacian * 5.2
+      const lit = clamp(0.54 + slopeLit * 0.54 + heightTint + ao, 0, 1)
 
       let sr, sg, sb
-      if (lit < 0.28) {
-        const t = lit / 0.28
-        sr = lerp(159, 191, t)
-        sg = lerp(193, 217, t)
-        sb = lerp(214, 233, t)
-      } else if (lit < 0.58) {
-        const t = (lit - 0.28) / 0.30
-        sr = lerp(191, 226, t)
-        sg = lerp(217, 241, t)
-        sb = lerp(233, 248, t)
-      } else if (lit < 0.84) {
-        const t = (lit - 0.58) / 0.26
-        sr = lerp(226, 247, t)
-        sg = lerp(241, 252, t)
+      if (lit < 0.26) {
+        const t = lit / 0.26
+        sr = lerp(117, 180, t)
+        sg = lerp(158, 211, t)
+        sb = lerp(192, 230, t)
+      } else if (lit < 0.56) {
+        const t = (lit - 0.26) / 0.30
+        sr = lerp(180, 224, t)
+        sg = lerp(211, 240, t)
+        sb = lerp(230, 248, t)
+      } else if (lit < 0.82) {
+        const t = (lit - 0.56) / 0.26
+        sr = lerp(224, 246, t)
+        sg = lerp(240, 251, t)
         sb = lerp(248, 255, t)
       } else {
-        const t = (lit - 0.84) / 0.16
-        sr = lerp(247, 255, t)
-        sg = lerp(252, 255, t)
+        const t = (lit - 0.82) / 0.18
+        sr = lerp(246, 255, t)
+        sg = lerp(251, 255, t)
         sb = 255
       }
 
-      // Subtle cool-plum depth shadow in deep concave crevices
-      if (laplacian > 0.03) {
-        const crev = clamp((laplacian - 0.03) * 3.2, 0, 0.28)
-        sr = lerp(sr, 134, crev)
-        sg = lerp(sg, 162, crev)
-        sb = lerp(sb, 186, crev)
+      // 2-step depth relief: deep concave crease shadow + crisp overhanging white snow lip
+      if (laplacian > 0.015) {
+        const crev = clamp((laplacian - 0.015) * 6.5, 0, 0.38)
+        sr = lerp(sr, 102, crev)
+        sg = lerp(sg, 140, crev)
+        sb = lerp(sb, 174, crev)
+      } else if (laplacian < -0.016 && h > iceThreshold + 0.08) {
+        const lip = clamp((-laplacian - 0.016) * 5.8, 0, 0.42)
+        sr = lerp(sr, 255, lip)
+        sg = lerp(sg, 255, lip)
+        sb = lerp(sb, 255, lip)
       }
 
       // Crisp tactile snow grain
-      const g = grain[idx] * 3.4
+      const g = grain[idx] * 3.2
       sr += g
       sg += g * 0.95
-      sb += g * 0.7
+      sb += g * 0.72
 
       let r = sr
       let gr = sg
       let b = sb
 
-      // Reveal frozen compacted ice / cobblestone-tinted ground where deeply scooped
-      if (h < iceThreshold + 0.08) {
+      // Reveal frosty-ice compacted floor where deeply scooped
+      if (h < iceThreshold + 0.09) {
         const iceMix = 1 - smoothstep(0.05, iceThreshold + 0.05, h)
         const cob = iceTex[idx]
         let ir = lerp(gDark[0], gLight[0], cob)
         let ig = lerp(gDark[1], gLight[1], cob)
         let ib = lerp(gDark[2], gLight[2], cob)
 
-        // Subtle directional gloss & frost bevel on exposed ice
-        const iceSlope = clamp(slopeLit * 0.35, -0.35, 0.55)
-        ir += iceSlope * 24
-        ig += iceSlope * 28
-        ib += iceSlope * 32
+        // Directional ice-grain & trench floor relief
+        const iceSlope = clamp(slopeLit * 0.38, -0.40, 0.58)
+        ir += iceSlope * 26
+        ig += iceSlope * 30
+        ib += iceSlope * 34
 
         if (isBlackIce) {
-          // Glossy specular sheen on black ice
-          const spec = Math.max(0, slopeLit * 0.55 + (cob - 0.55) * 0.8)
-          if (spec > 0.32) {
-            const glint = clamp((spec - 0.32) * 1.4, 0, 0.65)
-            ir = lerp(ir, 188, glint)
-            ig = lerp(ig, 226, glint)
-            ib = lerp(ib, 246, glint)
+          const spec = Math.max(0, slopeLit * 0.58 + (cob - 0.54) * 0.85)
+          if (spec > 0.30) {
+            const glint = clamp((spec - 0.30) * 1.45, 0, 0.68)
+            ir = lerp(ir, 190, glint)
+            ig = lerp(ig, 228, glint)
+            ib = lerp(ib, 248, glint)
           }
         } else if (profile.gloss > 0.15) {
-          // Hard crust subtle frost sheen
-          const sheen = clamp(slopeLit * 0.25, 0, 0.22)
-          ir = lerp(ir, 220, sheen)
-          ig = lerp(ig, 238, sheen)
-          ib = lerp(ib, 248, sheen)
+          const sheen = clamp(slopeLit * 0.28, 0, 0.24)
+          ir = lerp(ir, 222, sheen)
+          ig = lerp(ig, 240, sheen)
+          ib = lerp(ib, 250, sheen)
         }
 
-        // Crisp frosty transition rim right at the snow-ice edge
-        const edgeRim = Math.exp(-Math.pow((h - iceThreshold * 0.85) / 0.055, 2)) * 0.22
-        r = lerp(sr, ir, iceMix) + edgeRim * 18
-        gr = lerp(sg, ig, iceMix) + edgeRim * 22
-        b = lerp(sb, ib, iceMix) + edgeRim * 24
+        // Crisp overhanging frosty lip rim right at the snow-to-ice break
+        const edgeRim = Math.exp(-Math.pow((h - iceThreshold * 0.86) / 0.048, 2)) * 0.28
+        r = lerp(sr, ir, iceMix) + edgeRim * 22
+        gr = lerp(sg, ig, iceMix) + edgeRim * 26
+        b = lerp(sb, ib, iceMix) + edgeRim * 28
       }
 
       const p = idx * 4
@@ -521,8 +597,8 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
   const delay = field.delay
   const wallMask = field.wallMask
 
-  const outerR = radius * 1.48
-  const bermInner = radius * 0.88
+  const outerR = radius * 1.38
+  const bermInner = radius * 0.90
   const bermSpan = outerR - bermInner
 
   const minWX = Math.min(x0, x1) - outerR
@@ -540,7 +616,7 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
   const segLenSq = segX * segX + segY * segY
   const scoopPower = clamp(strength, 0.05, 1.0)
 
-  // Pass 1: Carve the interior trench and measure displaced snow
+  // Pass 1: Carve the interior trench with a crisp U-bowl profile & measure displaced snow
   let availSum = 0
   let availWeight = 0
   let displacedSum = 0
@@ -565,17 +641,19 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
 
       if (dist < radius) {
         const u = dist / radius
-        const profile = 1 - u * u
+        // Steep 2-step U-trench profile: crisp snow lip dropping cleanly onto frosty compacted floor
+        const u3 = u * u * u
+        const profile = 1 - u3
         const cur = depth[idx]
         const avail = clamp((cur - 0.10) / 0.72, 0, 1)
         availSum += avail * profile
         availWeight += profile
 
         const scoopable = Math.max(0, cur - 0.04)
-        const removed = Math.min(scoopable, (0.18 + scoopable * 0.62) * scoopPower * profile)
+        const removed = Math.min(scoopable, (0.24 + scoopable * 0.66) * scoopPower * profile)
         if (removed > 0.0005) {
           depth[idx] = Math.max(MIN_DEPTH, cur - removed)
-          delay[idx] = Math.max(delay[idx], 6.5)
+          delay[idx] = Math.max(delay[idx], 4.8)
           displacedSum += removed
           trenchCells++
           changed = true
@@ -584,11 +662,11 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
     }
   }
 
-  // Pass 2: Push realistic raised snow berms just outside the trench rim
+  // Pass 2: Push realistic raised snow berms + crisp overhanging snow lip outside the trench rim
   // Proportional to actual snow displaced so rolling over bare ice won't conjure snow
   if (displacedSum > 0.001 && trenchCells > 0) {
     const avgDisplaced = displacedSum / trenchCells
-    const bermBoost = Math.min(0.28, avgDisplaced * 0.68)
+    const bermBoost = Math.min(0.32, avgDisplaced * 0.76)
 
     for (let cy = minCY; cy <= maxCY; cy++) {
       const wy = (cy + 0.5) * cs
@@ -607,15 +685,15 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
         const dist = Math.hypot(wx - px, wy - py)
 
         if (dist >= bermInner && dist <= outerR) {
-          // Smooth bell ridge peaking around radius * 1.15
+          // Asymmetric ridge peaking sharply near the inner overhanging lip
           const b = (dist - bermInner) / bermSpan
-          const ridge = Math.sin(b * Math.PI)
+          const ridge = Math.sin(Math.pow(b, 0.82) * Math.PI)
           const add = bermBoost * ridge * ridge
           if (add > 0.0005) {
             const next = Math.min(MAX_DEPTH, depth[idx] + add)
             if (next > depth[idx]) {
               depth[idx] = next
-              delay[idx] = Math.max(delay[idx], 5.5)
+              delay[idx] = Math.max(delay[idx], 4.2)
               changed = true
             }
           }
@@ -625,6 +703,7 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
   }
 
   if (changed) {
+    markActiveTiles(field, minCX, minCY, maxCX, maxCY)
     markDirtyRect(field, minCX, minCY, maxCX, maxCY)
   }
 
@@ -632,7 +711,7 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
 }
 
 /**
- * Stamp a subtle concave footprint for Candle Girl or enemies.
+ * Stamp a crisp high-res boot footprint for Candle Girl or enemies.
  */
 export function stampFootprint(field, x, y, radius = 6, depthAmount = 0.24) {
   if (!field || radius <= 0.5) return
@@ -644,42 +723,47 @@ export function stampFootprint(field, x, y, radius = 6, depthAmount = 0.24) {
   const delay = field.delay
   const wallMask = field.wallMask
 
-  const outerR = radius * 1.38
+  // Subtle boot-sole oval proportions so 2px cells read as crisp boot prints
+  const rx = radius * 0.86
+  const ry = radius * 1.14
+  const outerR = ry * 1.34
   const minCX = clamp(Math.floor((x - outerR) / cs), 0, cols - 1)
   const maxCX = clamp(Math.ceil((x + outerR) / cs), 0, cols - 1)
   const minCY = clamp(Math.floor((y - outerR) / cs), 0, rows - 1)
   const maxCY = clamp(Math.ceil((y + outerR) / cs), 0, rows - 1)
 
-  const strength = clamp(depthAmount, 0.04, 0.65)
+  const strength = clamp(depthAmount, 0.05, 0.65)
   let changed = false
 
   for (let cy = minCY; cy <= maxCY; cy++) {
     const wy = (cy + 0.5) * cs
     const rowOff = cy * cols
+    const dy = (wy - y) / ry
     for (let cx = minCX; cx <= maxCX; cx++) {
       const idx = rowOff + cx
       if (wallMask[idx]) continue
       const wx = (cx + 0.5) * cs
-      const dist = Math.hypot(wx - x, wy - y)
-      if (dist > outerR) continue
+      const dx = (wx - x) / rx
+      const normDist = Math.hypot(dx, dy)
+      if (normDist > 1.34) continue
 
       const cur = depth[idx]
-      if (dist < radius) {
-        const u = dist / radius
-        const bowl = 1 - u * u
-        const scoopable = Math.max(0, cur - 0.16)
-        const removed = Math.min(scoopable, strength * bowl)
+      if (normDist < 1.0) {
+        // Crisp flat-bottom boot impression with steep rim edge
+        const bowl = 1 - normDist * normDist * Math.sqrt(normDist)
+        const scoopable = Math.max(0, cur - 0.14)
+        const removed = Math.min(scoopable, strength * 1.15 * bowl)
         if (removed > 0.001) {
           depth[idx] = cur - removed
-          delay[idx] = Math.max(delay[idx], 4.2)
+          delay[idx] = Math.max(delay[idx], 3.2)
           changed = true
         }
       } else if (cur > 0.22) {
-        const b = (dist - radius) / (outerR - radius)
-        const lip = Math.sin(b * Math.PI) * strength * 0.22
+        const b = (normDist - 1.0) / 0.34
+        const lip = Math.sin(b * Math.PI) * strength * 0.28
         if (lip > 0.001) {
           depth[idx] = Math.min(MAX_DEPTH, cur + lip)
-          delay[idx] = Math.max(delay[idx], 3.8)
+          delay[idx] = Math.max(delay[idx], 2.8)
           changed = true
         }
       }
@@ -687,6 +771,7 @@ export function stampFootprint(field, x, y, radius = 6, depthAmount = 0.24) {
   }
 
   if (changed) {
+    markActiveTiles(field, minCX, minCY, maxCX, maxCY)
     markDirtyRect(field, minCX, minCY, maxCX, maxCY)
   }
 }
@@ -737,11 +822,11 @@ export function craterSnow(field, x, y, radius = 30, depthAmount = 0.78) {
       const cur = depth[idx]
       if (dist < rEff) {
         const u = dist / rEff
-        const bowl = (1 - u * u)
-        const scoop = Math.min(Math.max(0, cur - 0.02), power * 0.88 * bowl)
+        const bowl = 1 - u * u * Math.sqrt(u)
+        const scoop = Math.min(Math.max(0, cur - 0.02), power * 0.92 * bowl)
         if (scoop > 0.001) {
           depth[idx] = Math.max(MIN_DEPTH, cur - scoop)
-          delay[idx] = Math.max(delay[idx], 8.5)
+          delay[idx] = Math.max(delay[idx], 6.2)
           changed = true
         }
       }
@@ -749,10 +834,10 @@ export function craterSnow(field, x, y, radius = 30, depthAmount = 0.78) {
       if (dist >= rimStart && dist <= outerEff && cur > 0.16) {
         const b = (dist - rimStart) / (outerEff - rimStart)
         const ridge = Math.sin(b * Math.PI)
-        const boost = power * 0.34 * ridge * ridge * clamp(cur / 0.75, 0.35, 1)
+        const boost = power * 0.38 * ridge * ridge * clamp(cur / 0.75, 0.35, 1)
         if (boost > 0.001) {
           depth[idx] = Math.min(MAX_DEPTH, depth[idx] + boost)
-          delay[idx] = Math.max(delay[idx], 7.5)
+          delay[idx] = Math.max(delay[idx], 5.6)
           changed = true
         }
       }
@@ -760,6 +845,7 @@ export function craterSnow(field, x, y, radius = 30, depthAmount = 0.78) {
   }
 
   if (changed) {
+    markActiveTiles(field, minCX, minCY, maxCX, maxCY)
     markDirtyRect(field, minCX, minCY, maxCX, maxCY)
   }
 }
@@ -792,37 +878,57 @@ export function updateSnowField(field, dt, weather) {
   const refillStep = profile.refillRate * stepDt
   const settleStep = profile.bermSettleRate * stepDt
 
-  const { cols, rows, base, depth, delay, wallMask } = field
+  const { cols, rows, tileCols, tileRows, base, depth, delay, wallMask, activeTiles } = field
   let minX = cols
   let minY = rows
   let maxX = -1
   let maxY = -1
 
-  for (let cy = 0; cy < rows; cy++) {
-    const rowOff = cy * cols
-    for (let cx = 0; cx < cols; cx++) {
-      const idx = rowOff + cx
-      if (wallMask[idx]) continue
+  // Only step 16x16 tiles that actually have carved/disturbed snow (keeps 480x270 silky 60fps!)
+  for (let ty = 0; ty < tileRows; ty++) {
+    const tRow = ty * tileCols
+    const cy0 = ty * TILE_SIZE
+    const cy1 = Math.min(rows, cy0 + TILE_SIZE)
+    for (let tx = 0; tx < tileCols; tx++) {
+      const tIdx = tRow + tx
+      if (!activeTiles[tIdx]) continue
 
-      if (delay[idx] > 0) {
-        delay[idx] = Math.max(0, delay[idx] - stepDt)
-        continue
+      const cx0 = tx * TILE_SIZE
+      const cx1 = Math.min(cols, cx0 + TILE_SIZE)
+      let tileStillActive = false
+
+      for (let cy = cy0; cy < cy1; cy++) {
+        const rowOff = cy * cols
+        for (let cx = cx0; cx < cx1; cx++) {
+          const idx = rowOff + cx
+          if (wallMask[idx]) continue
+
+          if (delay[idx] > 0) {
+            delay[idx] = Math.max(0, delay[idx] - stepDt)
+            tileStillActive = true
+            continue
+          }
+
+          const diff = base[idx] - depth[idx]
+          if (diff > 0.002) {
+            depth[idx] = Math.min(base[idx], depth[idx] + refillStep)
+            tileStillActive = true
+            if (cx < minX) minX = cx
+            if (cx > maxX) maxX = cx
+            if (cy < minY) minY = cy
+            if (cy > maxY) maxY = cy
+          } else if (diff < -0.002) {
+            depth[idx] = Math.max(base[idx], depth[idx] - settleStep)
+            tileStillActive = true
+            if (cx < minX) minX = cx
+            if (cx > maxX) maxX = cx
+            if (cy < minY) minY = cy
+            if (cy > maxY) maxY = cy
+          }
+        }
       }
 
-      const diff = base[idx] - depth[idx]
-      if (diff > 0.002) {
-        depth[idx] = Math.min(base[idx], depth[idx] + refillStep)
-        if (cx < minX) minX = cx
-        if (cx > maxX) maxX = cx
-        if (cy < minY) minY = cy
-        if (cy > maxY) maxY = cy
-      } else if (diff < -0.002) {
-        depth[idx] = Math.max(base[idx], depth[idx] - settleStep)
-        if (cx < minX) minX = cx
-        if (cx > maxX) maxX = cx
-        if (cy < minY) minY = cy
-        if (cy > maxY) maxY = cy
-      }
+      if (!tileStillActive) activeTiles[tIdx] = 0
     }
   }
 
@@ -848,7 +954,7 @@ export function drawSnowField(ctx, field) {
     ctx.imageSmoothingEnabled = prevSmoothing
   }
 
-  // Crisp high-DPI winter crystal sparkles over intact snow
+  // Crisp high-DPI winter crystal micro-sparkles & diamond frost glints over intact snow
   const { sparkles, depth, time } = field
   ctx.save()
   for (let i = 0; i < sparkles.length; i++) {
@@ -856,11 +962,21 @@ export function drawSnowField(ctx, field) {
     const d = depth[sp.cellIdx]
     if (d < 0.42) continue
     const glint = 0.5 + 0.5 * Math.sin(time * sp.speed + sp.phase)
-    if (glint < 0.62) continue
-    const alpha = (glint - 0.62) * 2.1 * clamp((d - 0.38) * 1.8, 0, 1)
-    const s = sp.size * (0.7 + glint * 0.5)
-    ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(3)})`
-    ctx.fillRect(sp.x - s * 0.5, sp.y - s * 0.5, s, s)
+    if (glint < 0.56) continue
+    const snowFactor = clamp((d - 0.38) * 1.8, 0, 1)
+    const alpha = (glint - 0.56) * 2.15 * snowFactor
+    const s = sp.size * (0.7 + glint * 0.55)
+    ctx.fillStyle = sp.coolTint
+      ? `rgba(224, 248, 255, ${(alpha * 0.92).toFixed(3)})`
+      : `rgba(255, 255, 255, ${alpha.toFixed(3)})`
+    if (sp.star && glint > 0.76 && d > 0.62) {
+      // Tiny crisp 4-point winter crystal glint
+      const arm = s * 1.45
+      ctx.fillRect(sp.x - arm, sp.y - 0.45, arm * 2, 0.9)
+      ctx.fillRect(sp.x - 0.45, sp.y - arm, 0.9, arm * 2)
+    } else {
+      ctx.fillRect(sp.x - s * 0.5, sp.y - s * 0.5, s, s)
+    }
   }
   ctx.restore()
 }
@@ -923,31 +1039,31 @@ export function drawSnowball(ctx, b, pos, weather = 'powderfall', candlePos = nu
   ctx.globalAlpha *= alpha
   ctx.translate(x, y)
 
-  // 1. Ground contact shadow + tight ambient occlusion rim (offset toward SE away from NW sun)
-  const shadowLift = b.punched ? r * 0.12 : 0
-  const shX = r * 0.16
-  const shY = r * 0.64 + shadowLift
+  // 1. Ground contact shadow + tight ambient occlusion rim aligned with ground contact
+  const shadowLift = b.punched ? r * 0.14 : 0
+  const shX = r * 0.13
+  const shY = r * 0.56 + shadowLift
 
   ctx.save()
   ctx.translate(shX, shY)
-  ctx.scale(1, 0.48)
-  const dropShadow = ctx.createRadialGradient(0, 0, r * 0.12, 0, 0, r * 1.06)
-  dropShadow.addColorStop(0, 'rgba(66, 92, 118, 0.34)')
-  dropShadow.addColorStop(0.62, 'rgba(78, 108, 134, 0.16)')
-  dropShadow.addColorStop(1, 'rgba(78, 108, 134, 0)')
+  ctx.scale(1, 0.46)
+  const dropShadow = ctx.createRadialGradient(0, 0, r * 0.10, 0, 0, r * 1.02)
+  dropShadow.addColorStop(0, 'rgba(62, 88, 114, 0.36)')
+  dropShadow.addColorStop(0.62, 'rgba(76, 106, 132, 0.16)')
+  dropShadow.addColorStop(1, 'rgba(76, 106, 132, 0)')
   ctx.fillStyle = dropShadow
   ctx.beginPath()
-  ctx.arc(0, 0, r * 1.06, 0, Math.PI * 2)
+  ctx.arc(0, 0, r * 1.02, 0, Math.PI * 2)
   ctx.fill()
   ctx.restore()
 
-  // Tight contact AO directly under the snowball base
+  // Tight contact AO directly where the snowball touches its carved snow trench
   ctx.save()
-  ctx.translate(r * 0.04, r * 0.78 + shadowLift * 0.4)
-  ctx.scale(1, 0.34)
-  ctx.fillStyle = 'rgba(62, 54, 74, 0.24)'
+  ctx.translate(0, r * 0.72 + shadowLift * 0.35)
+  ctx.scale(1, 0.32)
+  ctx.fillStyle = 'rgba(58, 48, 70, 0.28)'
   ctx.beginPath()
-  ctx.arc(0, 0, r * 0.66, 0, Math.PI * 2)
+  ctx.arc(0, 0, r * 0.68, 0, Math.PI * 2)
   ctx.fill()
   ctx.restore()
 
@@ -1022,10 +1138,28 @@ export function drawSnowball(ctx, b, pos, weather = 'powderfall', candlePos = nu
     ctx.fill()
 
     // Crisp catchlight rim beside clump
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.56)'
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.60)'
     ctx.beginPath()
     ctx.ellipse(cx - cr * 0.28, cy - cr * 0.28, cr * 0.58, cr * 0.38, i * 0.7, 0, Math.PI * 2)
     ctx.fill()
+  }
+
+  // Subtle crystalline snow-grain micro-sparkles rotating on the ball's sunlit face
+  if (r >= 9) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)'
+    for (let i = 0; i < 4; i++) {
+      const a = seed * 1.9 + i * 1.57
+      const dist = r * (0.28 + (i % 2) * 0.28)
+      const sx = Math.cos(a) * dist
+      const sy = Math.sin(a) * dist
+      // Only sparkle flecks currently rotated into the sunlit upper-left hemisphere
+      const worldX = sx * Math.cos(rot) - sy * Math.sin(rot)
+      const worldY = sx * Math.sin(rot) + sy * Math.cos(rot)
+      if (worldX + worldY < r * 0.22) {
+        const spSize = Math.max(1, r * 0.06)
+        ctx.fillRect(sx - spSize * 0.5, sy - spSize * 0.5, spSize, spSize)
+      }
+    }
   }
   ctx.restore()
 
@@ -1054,15 +1188,24 @@ export function drawSnowball(ctx, b, pos, weather = 'powderfall', candlePos = nu
     }
   }
 
-  // 6. Fixed world-space NW specular highlight (keeps 3D light consistent as ball rolls)
-  ctx.fillStyle = weatherId === 'hard_crust' ? 'rgba(255, 255, 255, 0.90)' : 'rgba(255, 255, 255, 0.78)'
+  // 6. Crisp frost-rim Fresnel highlight along the sunlit NW-to-NE arc + NW specular pill
+  ctx.strokeStyle = weatherId === 'black_ice'
+    ? 'rgba(215, 248, 255, 0.82)'
+    : 'rgba(255, 255, 255, 0.72)'
+  ctx.lineWidth = Math.max(1.1, r * 0.075)
+  ctx.lineCap = 'round'
+  ctx.beginPath()
+  ctx.arc(0, 0, r * 0.90, -Math.PI * 0.92, -Math.PI * 0.16)
+  ctx.stroke()
+
+  ctx.fillStyle = weatherId === 'hard_crust' ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.82)'
   ctx.beginPath()
   ctx.ellipse(-r * 0.34, -r * 0.38, r * 0.27, r * 0.16, -0.58, 0, Math.PI * 2)
   ctx.fill()
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)'
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'
   ctx.beginPath()
-  ctx.arc(-r * 0.44, -r * 0.46, Math.max(1, r * 0.08), 0, Math.PI * 2)
+  ctx.arc(-r * 0.44, -r * 0.46, Math.max(1, r * 0.085), 0, Math.PI * 2)
   ctx.fill()
 
   // Crisp golden inner rim when thrown

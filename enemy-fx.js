@@ -2,7 +2,7 @@ import { ENEMIES } from './enemy-roster.js'
 
 const TAU = 2 * Math.PI
 const brick = '#ac3443'
-const amber = '#ffcb66'
+const frostInk = '#263959'
 const ink = '#582338'
 
 function line(x, y, endX, endY) {
@@ -92,7 +92,7 @@ function charge(ctx, e, target, progress) {
   chevron.lineTo(1, 0)
   chevron.lineTo(-7, 8)
   stroke(ctx, chevron, ink, 5)
-  stroke(ctx, chevron, amber, 2.5)
+  stroke(ctx, chevron, '#d8f5ff', 2.5)
   ctx.restore()
 }
 
@@ -148,17 +148,84 @@ export function drawHazards(ctx, s, alpha = 1) {
     if (h.kind === 'shot') {
       const x = h.prevX + (h.x - h.prevX) * alpha
       const y = h.prevY + (h.y - h.prevY) * alpha
-      const shot = ring(x, y, h.r)
-      const tail = line(x, y, x - h.vx * 0.045, y - h.vy * 0.045)
-      stroke(ctx, tail, 'rgba(178,51,62,.45)', h.r)
-      ctx.fillStyle = '#e24342'
-      ctx.fill(shot)
-      stroke(ctx, shot, ink, 1.5)
-      ctx.fillStyle = amber
-      ctx.fill(ring(x, y, h.r * 0.52))
+      const angle = Math.atan2(h.vy, h.vx)
+      const tailLen = Math.max(h.r * 2.8, Math.hypot(h.vx, h.vy) * 0.055)
+      const tailX = x - Math.cos(angle) * tailLen
+      const tailY = y - Math.sin(angle) * tailLen
+
+      // Trailing frosty snow-mist tail
+      ctx.save()
+      ctx.lineCap = 'round'
+      const tailPath = line(x, y, tailX, tailY)
+      stroke(ctx, tailPath, 'rgba(130, 208, 255, 0.34)', h.r * 1.45)
+      stroke(ctx, tailPath, 'rgba(232, 249, 255, 0.65)', h.r * 0.65)
+      // Tiny trailing frost flecks
+      ctx.fillStyle = 'rgba(244, 253, 255, 0.8)'
+      ctx.beginPath()
+      ctx.arc(x - Math.cos(angle) * tailLen * 0.62 + Math.sin(angle) * h.r * 0.35, y - Math.sin(angle) * tailLen * 0.62 - Math.cos(angle) * h.r * 0.35, Math.max(1.2, h.r * 0.22), 0, TAU)
+      ctx.arc(tailX, tailY, Math.max(1.1, h.r * 0.18), 0, TAU)
+      ctx.fill()
+      ctx.restore()
+
+      // Pointed crystalline frost-ice shard oriented along velocity
+      ctx.save()
+      ctx.translate(x, y)
+      ctx.rotate(angle)
+      const r = h.r
+      const shard = new Path2D()
+      shard.moveTo(r * 1.55, 0)
+      shard.lineTo(-r * 0.2, r * 0.92)
+      shard.lineTo(-r * 1.25, 0)
+      shard.lineTo(-r * 0.2, -r * 0.92)
+      shard.closePath()
+
+      ctx.fillStyle = '#74d0ff'
+      ctx.fill(shard)
+
+      // Upper facet highlight
+      ctx.fillStyle = '#a8e8ff'
+      ctx.beginPath()
+      ctx.moveTo(r * 1.55, 0)
+      ctx.lineTo(-r * 0.2, -r * 0.92)
+      ctx.lineTo(-r * 1.25, 0)
+      ctx.closePath()
+      ctx.fill()
+
+      stroke(ctx, shard, frostInk, 1.55)
+
+      // Luminous snow-white core crystal
+      const core = new Path2D()
+      core.moveTo(r * 0.88, 0)
+      core.lineTo(-r * 0.15, r * 0.42)
+      core.lineTo(-r * 0.65, 0)
+      core.lineTo(-r * 0.15, -r * 0.42)
+      core.closePath()
+      ctx.fillStyle = '#f4fdff'
+      ctx.fill(core)
+      ctx.restore()
     } else if (h.kind === 'impact') {
-      const fade = h.time / h.duration
-      stroke(ctx, ring(h.x, h.y, h.r * (1 - 0.35 * fade)), `rgba(${h.rgb || '235,129,43'},${fade})`, 1 + 3 * fade)
+      const fade = Math.max(0, Math.min(1, h.time / h.duration))
+      const radius = h.r * (1 - 0.35 * fade)
+      const rgb = h.rgb || '135,214,255'
+      stroke(ctx, ring(h.x, h.y, radius), `rgba(${rgb},${fade})`, 1.2 + 2.8 * fade)
+      stroke(ctx, ring(h.x, h.y, Math.max(2, radius * 0.88)), `rgba(242,252,255,${fade * 0.65})`, 1 + 1.2 * fade)
+
+      // Crisp 6-point snowflake burst ticks around the impact ring
+      ctx.save()
+      ctx.strokeStyle = `rgba(235, 250, 255, ${fade * 0.85})`
+      ctx.lineWidth = Math.max(1, 1.8 * fade)
+      ctx.lineCap = 'round'
+      const tickLen = Math.max(3, Math.min(8, h.r * 0.18)) * fade
+      for (let k = 0; k < 6; k++) {
+        const a = k * (TAU / 6) + (1 - fade) * 0.35
+        const ca = Math.cos(a)
+        const sa = Math.sin(a)
+        ctx.beginPath()
+        ctx.moveTo(h.x + ca * (radius - tickLen * 0.35), h.y + sa * (radius - tickLen * 0.35))
+        ctx.lineTo(h.x + ca * (radius + tickLen), h.y + sa * (radius + tickLen))
+        ctx.stroke()
+      }
+      ctx.restore()
     }
   }
   ctx.restore()
