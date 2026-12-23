@@ -20,7 +20,8 @@ const VFX_TYPE = {
   shield: 4,
   trail: 5,
   vortex: 6,
-  wake: 7
+  wake: 7,
+  rune: 8
 }
 
 // Crisp glacier-cyan / frost-white / winter-sapphire defaults for snow/ice attacks
@@ -31,6 +32,7 @@ const DEFAULT_COLORS = {
   beam: [0.60, 0.92, 1.0],
   shield: [0.46, 0.92, 1.0],
   trail: [0.74, 0.93, 1.0],
+  rune: [0.42, 0.92, 1.0],
   damage: [1.0, 0.26, 0.34]
 }
 
@@ -40,7 +42,8 @@ const DEFAULT_DURATIONS = {
   burst: 0.32,
   beam: 0.36,
   shield: 0.44,
-  trail: 0.22
+  trail: 0.22,
+  rune: 0.52
 }
 
 // ============================================================================
@@ -567,10 +570,14 @@ void main() {
     float snowGlint = step(0.88, hash12(floor(vLocal * 0.24 + vec2(seed * 3.1, progress * 8.0)))) * (ring1 + ring2);
 
     float fade = (1.0 - progress) * (1.0 - progress * 0.35);
-    vec3 rimCol = mix(baseCol, vec3(0.95, 0.99, 1.0), 0.62);
+    // Preserve warm golden-amber hue for Kindled Hearth / warm shocks, frost-white for ice shocks
+    float warmth = clamp(baseCol.r - baseCol.b, 0.0, 1.0);
+    vec3 rimTarget = mix(vec3(0.95, 0.99, 1.0), vec3(1.0, 0.92, 0.68), warmth);
+    vec3 rimCol = mix(baseCol, rimTarget, 0.56);
 
-    // Deep winter-slate contrast ring on snow so impacts read crisply
-    outInk = mix(vec3(0.10, 0.20, 0.36), baseCol * 0.22, 0.4);
+    // High-contrast ink ring on snow (deep slate for frost, dark plum-umber for warm ember)
+    vec3 inkBase = mix(vec3(0.10, 0.20, 0.36), vec3(0.28, 0.12, 0.08), warmth);
+    outInk = mix(inkBase, baseCol * 0.22, 0.4);
     outInkAlpha = clamp((ring1 + ring2 * 0.45 * heavy) * 0.26 * fade * alphaMul, 0.0, 0.46);
 
     outGlow = (baseCol * (ring1 * 0.92 + ring2) + rimCol * (ring1 * ring1 * 0.82 + star * (heavy > 0.5 ? 1.4 : 1.15) + snowGlint * 0.85)) * fade * intensity * alphaMul;
@@ -688,10 +695,12 @@ void main() {
     float ripple = exp(-(rd * rd));
 
     float fade = smoothstep(0.0, 0.08, progress) * (1.0 - smoothstep(0.45, 1.0, progress));
-    vec3 iceHighlight = vec3(0.88, 0.97, 1.0);
-    vec3 col = mix(baseCol, iceHighlight, clamp(ripple * 0.75 + outerRim * 0.35, 0.0, 1.0));
+    float warmth = clamp(baseCol.r - baseCol.b, 0.0, 1.0);
+    // Golden-cyan prism flare for Ricochet Glaze bank shots, crisp ice highlight for Rook shield
+    vec3 prismHighlight = mix(vec3(0.88, 0.97, 1.0), vec3(0.70, 0.96, 1.0), warmth);
+    vec3 col = mix(baseCol, prismHighlight, clamp(ripple * 0.72 + outerRim * 0.38, 0.0, 1.0));
 
-    outInk = vec3(0.06, 0.18, 0.30);
+    outInk = mix(vec3(0.06, 0.18, 0.30), vec3(0.24, 0.16, 0.06), warmth * 0.65);
     outInkAlpha = shellBand * arcMask * 0.26 * fade * alphaMul;
 
     float shieldVal = (shellBand * (0.38 + hexLines * 0.85) + outerRim * 0.95 + ripple * (0.4 + hexLines * 0.9)) * arcMask;
@@ -740,43 +749,66 @@ void main() {
 
   // --------------------------------------------------------------------------
   // TYPE 6: VORTEX (swirling procedural frost-vortex aura / cold air-slipstream
-  //         ring around big rolling or thrown snowballs, radius >= 22)
+  //         vParams1.y > 0.5 => Blizzard Vortex upgrade: wide inward-pulling spiral!)
   // --------------------------------------------------------------------------
   else if (vfxType < 6.5) {
     float rad = max(vParams1.x, 20.0);
     float speedFactor = clamp(vParams0.z, 0.0, 1.0);
     float punched = clamp(vParams0.w, 0.0, 1.0);
+    float pullMode = vParams1.y;
 
     float r = length(vLocal);
     float theta = atan(vLocal.y, vLocal.x + 1e-6);
 
-    float innerR = rad * 0.82;
-    float outerR = rad * (1.42 + 0.18 * speedFactor);
-    float ringBand = smoothstep(innerR * 0.78, rad * 1.04, r) * (1.0 - smoothstep(rad * 1.12, outerR, r));
+    if (pullMode > 0.5) {
+      // Blizzard Vortex upgrade: wide unmistakable inward-suction cold spiral
+      float normR = r / rad;
+      float env = smoothstep(0.16, 0.42, normR) * (1.0 - smoothstep(0.76, 1.06, normR));
+      float spin = uTime * (6.2 + speedFactor * 4.5);
+      float logR = log(max(normR, 0.14));
+      // Negative logR + positive spin pulls visual waves INWARD toward the snowball!
+      float arm1 = 0.5 + 0.5 * sin(theta * 4.0 + spin + logR * 9.5 + seed);
+      float arm2 = 0.5 + 0.5 * sin(theta * 6.0 - spin * 0.6 + logR * 6.0 - seed);
+      float arms = pow(max(arm1, 0.0001), 3.0) * 0.78 + pow(max(arm2, 0.0001), 4.0) * 0.42;
 
-    float spin = uTime * (4.8 + speedFactor * 6.5);
-    float logR = log(max(r / rad, 0.25));
-    float spiral1 = 0.5 + 0.5 * sin(theta * 3.0 - spin + logR * 7.5 + seed);
-    float spiral2 = 0.5 + 0.5 * sin(theta * 5.0 + spin * 0.75 - logR * 5.0 - seed);
-    float ribbons = pow(max(spiral1, 0.0001), 3.0) * 0.72 + pow(max(spiral2, 0.0001), 4.0) * 0.45;
+      float outerD = (normR - 0.92) / 0.08;
+      float outerRing = exp(-(outerD * outerD)) * (0.4 + 0.6 * arm1);
+      float innerD = (normR - 0.52) / 0.09;
+      float innerRing = exp(-(innerD * innerD)) * 0.55;
 
-    float slipD = (r - rad * 1.15) / max(rad * 0.12, 2.5);
-    float slipRing = exp(-(slipD * slipD)) * (0.45 + 0.55 * spiral1);
+      vec3 vortexCol = mix(vec3(0.46, 0.84, 1.0), vec3(0.88, 0.97, 1.0), outerRing * 0.55);
+      outInk = vec3(0.08, 0.20, 0.36);
+      outInkAlpha = clamp((env * arms * 0.26 + outerRing * 0.18) * alphaMul, 0.0, 0.36);
+      outGlow = vortexCol * (env * arms * 0.62 + outerRing * 0.68 + innerRing * 0.45) * intensity * alphaMul;
+    } else {
+      float innerR = rad * 0.82;
+      float outerR = rad * (1.42 + 0.18 * speedFactor);
+      float ringBand = smoothstep(innerR * 0.78, rad * 1.04, r) * (1.0 - smoothstep(rad * 1.12, outerR, r));
 
-    vec3 goldTint = vec3(1.0, 0.90, 0.62);
-    vec3 auraCol = mix(baseCol, goldTint, punched * 0.42 + speedFactor * 0.20);
+      float spin = uTime * (4.8 + speedFactor * 6.5);
+      float logR = log(max(r / rad, 0.25));
+      float spiral1 = 0.5 + 0.5 * sin(theta * 3.0 - spin + logR * 7.5 + seed);
+      float spiral2 = 0.5 + 0.5 * sin(theta * 5.0 + spin * 0.75 - logR * 5.0 - seed);
+      float ribbons = pow(max(spiral1, 0.0001), 3.0) * 0.72 + pow(max(spiral2, 0.0001), 4.0) * 0.45;
 
-    outInk = vec3(0.10, 0.22, 0.36);
-    outInkAlpha = (ringBand * ribbons * 0.28 + slipRing * 0.20) * alphaMul;
+      float slipD = (r - rad * 1.15) / max(rad * 0.12, 2.5);
+      float slipRing = exp(-(slipD * slipD)) * (0.45 + 0.55 * spiral1);
 
-    outGlow = (auraCol * (ringBand * ribbons * 0.68 + slipRing * 0.75)) * intensity * alphaMul;
+      vec3 goldTint = vec3(1.0, 0.90, 0.62);
+      vec3 auraCol = mix(baseCol, goldTint, punched * 0.42 + speedFactor * 0.20);
+
+      outInk = vec3(0.10, 0.22, 0.36);
+      outInkAlpha = (ringBand * ribbons * 0.28 + slipRing * 0.20) * alphaMul;
+
+      outGlow = (auraCol * (ringBand * ribbons * 0.68 + slipRing * 0.75)) * intensity * alphaMul;
+    }
   }
 
   // --------------------------------------------------------------------------
   // TYPE 7: WAKE (soft GPU frost-mist / cold-air motion wake behind moving
   //         enemies; intensifies into directional speed-streak on charge/leap)
   // --------------------------------------------------------------------------
-  else {
+  else if (vfxType < 7.5) {
     float tailLen = max(vParams0.z, 16.0);
     float boost = clamp(vParams0.w, 0.0, 1.0);
     float rad = max(vParams1.x, 10.0);
@@ -807,6 +839,50 @@ void main() {
 
     vec3 streakCol = mix(baseCol, vec3(0.95, 0.99, 1.0), 0.58);
     outGlow = (baseCol * mistBody * mistPuffs * (0.16 + boost * 0.32) + streakCol * streaks * 0.72) * intensity * alphaMul;
+  }
+
+  // --------------------------------------------------------------------------
+  // TYPE 8: RUNE (pulsing 360° cyan hexagonal cryo-rune aura for Cryo Landmines
+  //         & one-shot rune flashes; vParams0.w = pulse 0..1)
+  // --------------------------------------------------------------------------
+  else {
+    float rad = max(vParams1.x, 12.0);
+    float pulse = clamp(vParams0.w, 0.0, 1.0);
+    float isOneShot = vParams1.y;
+
+    float r = length(vLocal);
+    float theta = atan(vLocal.y, vLocal.x + 1e-6);
+    float curR = isOneShot > 0.5 ? rad * (0.35 + 0.85 * progress) : rad;
+    float normR = r / max(curR, 4.0);
+
+    // Outer hexagonal cryo-rune ring + inner concentric ring
+    float hexAngle = mod(theta + uTime * 0.65 + seed, PI / 3.0) - PI / 6.0;
+    float hexR = normR * cos(hexAngle) / 0.8660254;
+    float dHex = (hexR - 0.92) / 0.085;
+    float hexRing = exp(-(dHex * dHex));
+
+    float dCirc = (normR - 0.66) / 0.075;
+    float innerRing = exp(-(dCirc * dCirc)) * 0.7;
+
+    // Rotating 6-point cryo-crystal spokes + hex lattice inside the rune
+    float spokes = pow(max(abs(cos(theta * 3.0 - uTime * 0.9 + seed)), 0.0001), 10.0)
+                 * smoothstep(0.96, 0.25, normR) * smoothstep(0.12, 0.35, normR);
+    float hexD = hexEdgeDist(vLocal * 0.16 + vec2(seed, -seed));
+    float hexGrid = smoothstep(0.11, 0.015, hexD) * smoothstep(0.98, 0.55, hexR) * 0.65;
+
+    // Pulsing core crystal
+    float core = exp(-normR * normR * 11.0) * (0.55 + 0.45 * pulse);
+
+    float env = isOneShot > 0.5
+      ? smoothstep(0.0, 0.1, progress) * (1.0 - smoothstep(0.35, 1.0, progress))
+      : (0.68 + 0.32 * pulse);
+
+    vec3 hiCol = mix(baseCol, vec3(0.92, 0.99, 1.0), 0.62);
+    outInk = vec3(0.06, 0.18, 0.32);
+    outInkAlpha = clamp((hexRing * 0.32 + innerRing * 0.20 + spokes * 0.18) * env * alphaMul, 0.0, 0.42);
+
+    float runeGlow = hexRing * (0.85 + 0.35 * pulse) + innerRing * 0.65 + spokes * 0.72 + hexGrid * (0.45 + 0.35 * pulse);
+    outGlow = (baseCol * runeGlow + hiCol * (core * 1.1 + hexRing * hexRing * 0.45)) * env * intensity * alphaMul;
   }
 
   float totalAlpha = max(outInkAlpha, max(outGlow.r, max(outGlow.g, outGlow.b)));
@@ -1354,6 +1430,23 @@ export function triggerVfx(vfx, event) {
       duration,
       seed
     })
+    return
+  }
+
+  if (type === 'rune') {
+    pushEffect(vfx, {
+      type: VFX_TYPE.rune,
+      x: event.x ?? ARENA_W * 0.5,
+      y: event.y ?? ARENA_H * 0.5,
+      radius: Math.max(14, event.radius ?? 34),
+      color,
+      intensity,
+      alpha,
+      age: 0,
+      duration,
+      seed,
+      lightFlash: true
+    })
   }
 }
 
@@ -1546,16 +1639,62 @@ export function renderShaderVfx(vfx, state = {}) {
       const bb = bigBalls[i]
       if (!bb || !Number.isFinite(bb.x) || !Number.isFinite(bb.y)) continue
       const rad = bb.radius ?? bb.size ?? 0
-      if (rad < 22) continue
+      const hasVortex = (bb.vortexRadius > 0) || Boolean(bb.upgradeVortex)
+      if (rad < 22 && !hasVortex) continue
       const sizeT = clamp((rad - 22) / 28, 0, 1)
       const isPunched = Boolean(bb.punched)
+      const col = bb.color
+        ? parseColor(bb.color, [0.56, 0.88, 1.0])
+        : (isPunched ? [0.94, 0.92, 0.72] : [0.56, 0.88, 1.0])
       vfx.lightPosArr[lightCount * 4] = toSx(bb.x)
       vfx.lightPosArr[lightCount * 4 + 1] = toSy(bb.y)
-      vfx.lightPosArr[lightCount * 4 + 2] = rad * (isPunched ? 3.2 : 2.4) * camZoom
+      vfx.lightPosArr[lightCount * 4 + 2] = Math.max(rad * (isPunched ? 3.2 : 2.4), bb.vortexRadius ? bb.vortexRadius * 0.9 : 0) * camZoom
       vfx.lightPosArr[lightCount * 4 + 3] = (0.28 + 0.34 * sizeT) * (isPunched ? 1.25 : 0.8) * zoomLightAtten
-      vfx.lightColArr[lightCount * 3] = isPunched ? 0.94 : 0.56
-      vfx.lightColArr[lightCount * 3 + 1] = isPunched ? 0.92 : 0.88
-      vfx.lightColArr[lightCount * 3 + 2] = isPunched ? 0.72 : 1.0
+      vfx.lightColArr[lightCount * 3] = col[0]
+      vfx.lightColArr[lightCount * 3 + 1] = col[1]
+      vfx.lightColArr[lightCount * 3 + 2] = col[2]
+      lightCount++
+    }
+  }
+
+  // Add subtle cyan emissive bloom cores for armed Cryo Landmines
+  const mines = state.mines
+  if (Array.isArray(mines)) {
+    for (let i = 0; i < mines.length && lightCount < MAX_LIGHTS; i++) {
+      const mn = mines[i]
+      if (!mn || !Number.isFinite(mn.x) || !Number.isFinite(mn.y)) continue
+      const rad = Math.max(12, mn.r ?? mn.radius ?? 22)
+      const pulse = Number.isFinite(mn.pulse) ? clamp(mn.pulse, 0, 1) : (0.5 + 0.5 * Math.sin(time * 5.2 + i * 1.7))
+      const sx = toSx(mn.x)
+      const sy = toSy(mn.y)
+      const sRad = rad * 2.4 * camZoom
+      if (sx + sRad < -30 || sx - sRad > ARENA_W + 30 || sy + sRad < -30 || sy - sRad > ARENA_H + 30) continue
+      const col = mn.color ? parseColor(mn.color, DEFAULT_COLORS.rune) : DEFAULT_COLORS.rune
+      vfx.lightPosArr[lightCount * 4] = sx
+      vfx.lightPosArr[lightCount * 4 + 1] = sy
+      vfx.lightPosArr[lightCount * 4 + 2] = sRad
+      vfx.lightPosArr[lightCount * 4 + 3] = (0.36 + 0.24 * pulse) * zoomLightAtten
+      vfx.lightColArr[lightCount * 3] = col[0]
+      vfx.lightColArr[lightCount * 3 + 1] = col[1]
+      vfx.lightColArr[lightCount * 3 + 2] = col[2]
+      lightCount++
+    }
+  }
+
+  // Add subtle ice-needle bloom cores for active Icicle Volley shards
+  const shards = state.shards
+  if (Array.isArray(shards)) {
+    for (let i = 0; i < shards.length && lightCount < MAX_LIGHTS; i++) {
+      const sh = shards[i]
+      if (!sh || !Number.isFinite(sh.x) || !Number.isFinite(sh.y)) continue
+      const col = parseColor(sh.color, [0.61, 0.94, 1.0])
+      vfx.lightPosArr[lightCount * 4] = toSx(sh.x)
+      vfx.lightPosArr[lightCount * 4 + 1] = toSy(sh.y)
+      vfx.lightPosArr[lightCount * 4 + 2] = Math.max(28, (sh.radius ?? sh.r ?? 6) * 4.5 * camZoom)
+      vfx.lightPosArr[lightCount * 4 + 3] = (sh.intensity ?? 0.36) * zoomLightAtten
+      vfx.lightColArr[lightCount * 3] = col[0]
+      vfx.lightColArr[lightCount * 3 + 1] = col[1]
+      vfx.lightColArr[lightCount * 3 + 2] = col[2]
       lightCount++
     }
   }
@@ -1707,13 +1846,36 @@ export function renderShaderVfx(vfx, state = {}) {
     }
   }
 
-  // 2b. Big snowball swirling frost-vortex auras & icy-gold frost-comet wakes (radius >= 22)
+  // 2a-bis. Armed Cryo Landmine pulsing hexagonal cryo-rune auras (world -> screen)
+  if (Array.isArray(mines)) {
+    for (let i = 0; i < mines.length && quadCount < MAX_VFX_QUADS; i++) {
+      const mn = mines[i]
+      if (!mn || !Number.isFinite(mn.x) || !Number.isFinite(mn.y)) continue
+      const rad = Math.max(12, mn.r ?? mn.radius ?? 22)
+      const pulse = Number.isFinite(mn.pulse) ? clamp(mn.pulse, 0, 1) : (0.5 + 0.5 * Math.sin(time * 5.2 + i * 1.7))
+      const sx = toSx(mn.x)
+      const sy = toSy(mn.y)
+      const sRad = rad * camZoom
+      const halfSize = sRad * 1.28 + 10 * camZoom
+      const col = mn.color ? parseColor(mn.color, DEFAULT_COLORS.rune) : DEFAULT_COLORS.rune
+      offset = pushAxisAlignedQuad(
+        data, offset, sx, sy, halfSize,
+        VFX_TYPE.rune, 0.0, 0.0, pulse,
+        sRad, 0.0, 0.88 + 0.28 * pulse, (i * 2.13) % 10.0,
+        col[0], col[1], col[2], 0.92
+      )
+      quadCount++
+    }
+  }
+
+  // 2b. Big snowball swirling frost-vortex auras, Blizzard Vortex pull spirals & comet wakes
   if (Array.isArray(bigBalls)) {
     for (let i = 0; i < bigBalls.length && quadCount < MAX_VFX_QUADS; i++) {
       const bb = bigBalls[i]
       if (!bb || !Number.isFinite(bb.x) || !Number.isFinite(bb.y)) continue
       const rad = bb.radius ?? bb.size ?? 0
-      if (rad < 22) continue
+      const vortexR = bb.vortexRadius > 0 ? bb.vortexRadius : (bb.upgradeVortex ? Math.max(rad * 2.4, 58) : 0)
+      if (rad < 22 && vortexR <= 0) continue
       const vx = bb.vx ?? 0
       const vy = bb.vy ?? 0
       const speed = Math.hypot(vx, vy)
@@ -1722,18 +1884,36 @@ export function renderShaderVfx(vfx, state = {}) {
       const punched = Boolean(bb.punched)
       const sx = toSx(bb.x)
       const sy = toSy(bb.y)
-      const sRad = rad * camZoom
+      const sRad = Math.max(12, rad) * camZoom
+      const ballCol = bb.color ? parseColor(bb.color, [0.58, 0.90, 1.0]) : [0.58, 0.90, 1.0]
 
-      const halfSize = (rad * (1.55 + 0.18 * speedT) + 8) * camZoom
-      offset = pushAxisAlignedQuad(
-        data, offset, sx, sy, halfSize,
-        VFX_TYPE.vortex, 0.0, speedT, punched ? 1.0 : 0.0,
-        sRad, 0, 0.65 + 0.45 * sizeT + (punched ? 0.22 : 0.0), (i * 1.91) % 10.0,
-        0.58, 0.90, 1.0, 0.65 + 0.30 * sizeT
-      )
-      quadCount++
+      // Blizzard Vortex upgrade: wide unmistakable inward-pulling spiral
+      if (vortexR > 0 && quadCount < MAX_VFX_QUADS) {
+        const sVortexR = vortexR * camZoom
+        const halfSize = sVortexR * 1.12 + 8 * camZoom
+        offset = pushAxisAlignedQuad(
+          data, offset, sx, sy, halfSize,
+          VFX_TYPE.vortex, 0.0, speedT, punched ? 1.0 : 0.0,
+          sVortexR, 1.0, 0.78 + 0.30 * sizeT, (i * 2.31) % 10.0,
+          ballCol[0], ballCol[1], ballCol[2], 0.84
+        )
+        quadCount++
+      }
 
-      if ((punched || speed >= 65) && quadCount < MAX_VFX_QUADS) {
+      // Standard big snowball tight frost-vortex aura (radius >= 22)
+      if (rad >= 22 && quadCount < MAX_VFX_QUADS) {
+        const halfSize = (rad * (1.55 + 0.18 * speedT) + 8) * camZoom
+        offset = pushAxisAlignedQuad(
+          data, offset, sx, sy, halfSize,
+          VFX_TYPE.vortex, 0.0, speedT, punched ? 1.0 : 0.0,
+          sRad, 0.0, 0.65 + 0.45 * sizeT + (punched ? 0.22 : 0.0), (i * 1.91) % 10.0,
+          ballCol[0], ballCol[1], ballCol[2], 0.65 + 0.30 * sizeT
+        )
+        quadCount++
+      }
+
+      // Intense frost-comet wake (uses custom bb.color e.g. golden-cyan #ffe08a for Ricochet Glaze!)
+      if ((punched || speed >= 65) && (rad >= 22 || bb.color) && quadCount < MAX_VFX_QUADS) {
         const ux = speed > 1e-3 ? vx / speed : 1
         const uy = speed > 1e-3 ? vy / speed : 0
         const tailLen = clamp(speed * 0.18 + rad * 2.2, 42, 165) * camZoom
@@ -1742,7 +1922,7 @@ export function renderShaderVfx(vfx, state = {}) {
           data, offset, sx, sy, ux, uy, -tailLen - 8 * camZoom, sRad * 1.35 + 6 * camZoom, halfPerp,
           VFX_TYPE.trail, 0.08, tailLen, sRad,
           sRad * 0.88, 1.0, 0.78 + 0.42 * sizeT, (i * 2.71) % 10.0,
-          0.62, 0.92, 1.0, 0.88
+          ballCol[0], ballCol[1], ballCol[2], 0.88
         )
         quadCount++
       }
@@ -1828,6 +2008,16 @@ export function renderShaderVfx(vfx, state = {}) {
         r, g, b, a
       )
       quadCount++
+    } else if (fx.type === VFX_TYPE.rune) {
+      const sRad = fx.radius * camZoom
+      const halfSize = sRad * 1.38 + 14 * camZoom
+      offset = pushAxisAlignedQuad(
+        data, offset, toSx(fx.x), toSy(fx.y), halfSize,
+        VFX_TYPE.rune, p, 0.0, 1.0 - p,
+        sRad, 1.0, fx.intensity, fx.seed,
+        r, g, b, a
+      )
+      quadCount++
     }
   }
 
@@ -1852,6 +2042,32 @@ export function renderShaderVfx(vfx, state = {}) {
         VFX_TYPE.trail, 0.12, tailLen, sRad,
         sRad, 0, pr.intensity ?? 0.62, (i * 2.37) % 10.0,
         col[0], col[1], col[2], 0.85
+      )
+      quadCount++
+    }
+  }
+
+  // 2e. Crisp glowing Icicle Volley needle comet trails (if passed via state.shards)
+  if (Array.isArray(shards)) {
+    for (let i = 0; i < shards.length && quadCount < MAX_VFX_QUADS; i++) {
+      const sh = shards[i]
+      if (!sh || !Number.isFinite(sh.x) || !Number.isFinite(sh.y)) continue
+      const vx = sh.vx ?? 0
+      const vy = sh.vy ?? 0
+      const speed = Math.hypot(vx, vy)
+      if (speed < 20) continue
+      const ux = vx / speed
+      const uy = vy / speed
+      const rad = Math.max(3.5, sh.radius ?? sh.r ?? 5.5)
+      const sRad = rad * camZoom
+      const tailLen = clamp(speed * 0.11 + rad * 3.2, 22, 74) * camZoom
+      const halfPerp = (rad * 1.45 + 4) * camZoom
+      const col = parseColor(sh.color, [0.61, 0.94, 1.0])
+      offset = pushOrientedQuad(
+        data, offset, toSx(sh.x), toSy(sh.y), ux, uy, -tailLen - 3 * camZoom, sRad * 1.8 + 3 * camZoom, halfPerp,
+        VFX_TYPE.trail, 0.08, tailLen, sRad,
+        sRad, 0, sh.intensity ?? 0.85, (i * 1.73) % 10.0,
+        col[0], col[1], col[2], 0.92
       )
       quadCount++
     }

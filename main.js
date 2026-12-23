@@ -1,5 +1,5 @@
 import { ROOM_LAYOUTS } from './rooms.js'
-import { ballContact, drawCandle, loadCandle, makeThrow, playerPose, throwKind } from './candle.js'
+import { ballContact, drawCandle, drawCandleCutscene, loadCandle, makeThrow, playerPose, throwKind } from './candle.js'
 import { UPGRADES } from './upgrades.js'
 import { createRandomSeed, createSeededRandom, shuffleWithRng } from './random.js'
 import { drawEnemyWarnings, drawHazards } from './enemy-fx.js'
@@ -9,6 +9,8 @@ import {
   createSnowField,
   snowAt as sampleSnowAt,
   carveSnowPath,
+  carveBareGroundTrail,
+  refillAllSnow,
   getSnowballGroundContact,
   stampFootprint,
   craterSnow,
@@ -40,12 +42,19 @@ import {
   unlockAudio,
   isMuted,
   toggleMute,
+  getVolume,
+  setVolume,
   setRollSound,
   playThrow,
   playImpact,
   playHit,
-  playShield
+  playShield,
+  playRicochet,
+  playGuardBreak,
+  playUpgrade,
+  playWaveClear
 } from './audio.js'
+import { createCutscenePlayer, CUTSCENES } from './cutscenes.js'
 
 const canvas = document.querySelector('#game')
 const ctx = canvas.getContext('2d')
@@ -53,6 +62,7 @@ const hint = document.querySelector('#hint')
 const overlay = document.querySelector('#overlay')
 const waveUI = document.querySelector('#wave')
 const healthUI = document.querySelector('#health')
+const volumeHudUI = document.querySelector('#volume-hud')
 const volumeValueUI = document.querySelector('#volume-value')
 const volumeTierUI = document.querySelector('#volume-tier')
 const volumeBarFillUI = document.querySelector('#volume-bar-fill')
@@ -63,6 +73,20 @@ const pauseOverlay = document.querySelector('#pause-overlay')
 const resumeBtn = document.querySelector('#resume-btn')
 const restartBtn = document.querySelector('#restart-btn')
 const pauseMuteBtn = document.querySelector('#pause-mute-btn')
+const quitTitleBtn = document.querySelector('#quit-title-btn')
+const titleVolumeInput = document.querySelector('#title-volume')
+const titleVolumeVal = document.querySelector('#title-volume-val')
+const pauseVolumeInput = document.querySelector('#pause-volume')
+const pauseVolumeVal = document.querySelector('#pause-volume-val')
+const titleScreen = document.querySelector('#title-screen')
+const titleBg = document.querySelector('#title-bg')
+const titleStartBtn = document.querySelector('#title-start')
+const titleBgUrls = import.meta.glob(['./assets/cgs/Wick-and-Snow.png', './assets/title-bg.{png,jpg,jpeg,webp}'], { eager: true, query: '?url', import: 'default' })
+const firstTitleBg = titleBgUrls['./assets/cgs/Wick-and-Snow.png'] || Object.values(titleBgUrls)[0]
+if (titleBg && firstTitleBg) {
+  titleBg.src = firstTitleBg
+  titleBg.hidden = false
+}
 const touchMoveZone = document.querySelector('#touch-move-zone')
 const touchMoveBase = document.querySelector('#touch-move-base')
 const touchMoveKnob = document.querySelector('#touch-move-knob')
@@ -96,6 +120,7 @@ canvas.width = W * 2
 canvas.height = H * 2
 ctx.scale(2, 2)
 const shaderVfx = createShaderVfx(canvas)
+const cutscenes = createCutscenePlayer()
 let spritesReady = false
 
 let keys = new Set()
@@ -121,6 +146,7 @@ let lastHealthKey = ''
 
 function syncMuteUi() {
   const muted = isMuted()
+  const pct = muted ? 0 : Math.round(getVolume() * 100)
   if (muteBtn) {
     muteBtn.classList.toggle('is-muted', muted)
     muteBtn.setAttribute('aria-pressed', String(muted))
@@ -129,6 +155,38 @@ function syncMuteUi() {
     pauseMuteBtn.textContent = muted ? 'Sound: Muted' : 'Sound: On'
     pauseMuteBtn.setAttribute('aria-pressed', String(muted))
   }
+  if (titleVolumeInput) titleVolumeInput.value = String(pct)
+  if (titleVolumeVal) titleVolumeVal.textContent = `${pct}%`
+  if (pauseVolumeInput) pauseVolumeInput.value = String(pct)
+  if (pauseVolumeVal) pauseVolumeVal.textContent = `${pct}%`
+}
+
+function freezeInterpolations() {
+  if (!s) return
+  if (s.p) {
+    s.p.prevX = s.p.x
+    s.p.prevY = s.p.y
+    s.p.vx = 0
+    s.p.vy = 0
+  }
+  if (s.cam) {
+    s.cam.prevX = s.cam.x
+    s.cam.prevY = s.cam.y
+  }
+  for (const e of s.enemies || []) {
+    e.prevX = e.x
+    e.prevY = e.y
+  }
+  for (const b of s.balls || []) {
+    b.prevX = b.x
+    b.prevY = b.y
+  }
+  for (const h of s.hazards || []) {
+    h.prevX = h.x
+    h.prevY = h.y
+  }
+  keys.clear()
+  s.shake = 0
 }
 
 function setPaused(nextPaused) {
@@ -137,7 +195,7 @@ function setPaused(nextPaused) {
   s.paused = target
   if (target) {
     cancelRoll()
-    keys.clear()
+    freezeInterpolations()
     setRollSound(0, 0)
     touchState.movePointerId = null
     touchState.moveX = 0
@@ -170,6 +228,123 @@ function syncFullscreenUi() {
 function addShake(amount) {
   if (!s) return
   s.shake = Math.min(12, Math.max(s.shake || 0, amount))
+}
+
+function showCallout(text, duration = 2.8) {
+  if (!hint || !text) return
+  hint.textContent = text
+  hint.hidden = false
+  if (s) s.hintTimer = duration
+}
+
+function hideCallout() {
+  if (hint) hint.hidden = true
+  if (s) s.hintTimer = 0
+}
+
+function syncTitleUi() {
+  const onTitle = Boolean(s && s.mode === 'title')
+  document.body.classList.toggle('mode-title', onTitle)
+  if (titleScreen) titleScreen.hidden = !onTitle
+}
+
+function startCutscene(idOrScript, onDone = null) {
+  if (!s) {
+    cutscenes.play(idOrScript, onDone)
+    return
+  }
+  const prevMode = s.mode === 'cutscene' ? 'play' : s.mode
+  cancelRoll()
+  setRollSound(0, 0)
+  setPaused(false)
+  freezeInterpolations()
+  hideCallout()
+  s.mode = 'cutscene'
+  overlay.hidden = true
+  syncTitleUi()
+  cutscenes.play(idOrScript, () => {
+    if (s && s.mode === 'cutscene') s.mode = prevMode
+    if (onDone) onDone()
+    syncTitleUi()
+  })
+}
+
+if (typeof window !== 'undefined') {
+  window.playCutscene = (idOrScript, cb) => startCutscene(idOrScript, cb)
+  window.CUTSCENES = CUTSCENES
+}
+
+function startTransition(kind, duration, onDone = null) {
+  if (!s) {
+    if (onDone) onDone()
+    return
+  }
+  cancelRoll()
+  setRollSound(0, 0)
+  setPaused(false)
+  freezeInterpolations()
+  hideCallout()
+  overlay.hidden = true
+  s.mode = 'transition'
+  s.transition = { kind, elapsed: 0, duration, onDone, flared: false, windBeat: 0 }
+  syncTitleUi()
+  if (kind === 'opening_in') {
+    if (s.cam) {
+      s.cam.zoom = 2.35
+      const c = clampCam(s.p.x, s.p.y, s.cam.zoom)
+      s.cam.x = s.cam.prevX = c.x
+      s.cam.y = s.cam.prevY = c.y
+    }
+    if (s.env) spawnSnowBurst(s.env, s.p.x - 160, s.p.y - 60, 26, 210, 'wind')
+    triggerVfx(shaderVfx, { type: 'beam', x: s.p.x - 280, y: s.p.y - 110, x2: s.p.x + 280, y2: s.p.y + 70, color: '#cfe9ff', width: 22 })
+  } else if (kind === 'death_out') {
+    triggerVfx(shaderVfx, { type: 'shockwave', x: s.p.x, y: s.p.y, radius: 135, color: '#8ec8e8', distort: 0.55 })
+    if (s.env) spawnSnowBurst(s.env, s.p.x, s.p.y - 12, 22, 120, 'ember')
+  } else if (kind === 'win_out') {
+    if (s.cam) {
+      s.cam.zoom = 2.25
+      const c = clampCam(s.p.x, s.p.y, s.cam.zoom)
+      s.cam.x = s.cam.prevX = c.x
+      s.cam.y = s.cam.prevY = c.y
+    }
+    triggerVfx(shaderVfx, { type: 'shockwave', x: s.p.x, y: s.p.y, radius: 185, color: '#ffd26a', distort: 0.7, heavy: true })
+    triggerVfx(shaderVfx, { type: 'burst', x: s.p.x, y: s.p.y - 8, radius: 96, color: '#ffd26a', count: 16, heavy: true })
+    if (s.env) spawnSnowBurst(s.env, s.p.x, s.p.y, 32, 150, 'ember')
+  }
+}
+
+function finishTransition() {
+  if (!s || !s.transition) return
+  const { onDone } = s.transition
+  s.transition = null
+  if (s.cam) s.cam.zoom = CAMERA_ZOOM
+  if (onDone) onDone()
+  syncTitleUi()
+}
+
+function addPopup(x, y, text, color = '#f7fcff', scale = 1) {
+  if (!s || !text) return
+  s.popups.push({
+    x: x + (Math.random() - 0.5) * 8,
+    y: y - 10,
+    text: String(text),
+    color,
+    scale,
+    age: 0,
+    duration: scale >= 1.2 ? 0.92 : 0.72,
+    vy: -44
+  })
+  if (s.popups.length > 36) s.popups.shift()
+}
+
+function recordKills(delta, x, y) {
+  if (!s || delta <= 0) return
+  s.multiKillCount = (s.multiKillTimer > 0 ? s.multiKillCount : 0) + delta
+  s.multiKillTimer = 0.48
+  if (s.multiKillCount >= 2) {
+    const label = s.multiKillCount === 2 ? 'DOUBLE!' : s.multiKillCount === 3 ? 'TRIPLE!' : 'AVALANCHE!'
+    addPopup(x, y - 18, label, '#ffe28a', 1.32)
+  }
 }
 
 function clampCam(x, y, zoom = CAMERA_ZOOM) {
@@ -206,7 +381,7 @@ function reset(seedOverride = null) {
   const weather = WEATHER_RULES[Math.floor(rng() * WEATHER_RULES.length)]
   s = {
     p: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, vx: 0, vy: 0, hp: 5, inv: 0, faceX: 0, faceY: 1, walking: false, poseMs: 0, stepDist: 0, stepSide: 1 },
-    balls: [], nextBallId: 1, enemies: [], hazards: [], seenEnemies: new Set(), walls: [], snowField: null, env: null, pendingThrow: null,
+    balls: [], nextBallId: 1, enemies: [], hazards: [], icePatches: [], playerShards: [], vacuumFlecks: [], popups: [], seenEnemies: new Set(), walls: [], snowField: null, env: null, pendingThrow: null,
     mouseHeld: false, rollSpawned: false, rollBlocked: false, rollBallId: null, rollPointerId: null,
     cursorX: W / 2, cursorY: H / 2, pointerScreenX: W / 2, pointerScreenY: H / 2,
     cam: { x: W / 2, y: H / 2, prevX: W / 2, prevY: H / 2, zoom: CAMERA_ZOOM },
@@ -218,33 +393,45 @@ function reset(seedOverride = null) {
     damage: weather.damageBonus || 0,
     growthMultiplier: weather.growthMultiplier || 1,
     playerSpeedBonus: 0,
+    baseSpeedBonus: 0,
+    throwBurstTimer: 0,
     shotSpeedMultiplier: weather.shotSpeedMultiplier || 1,
     shotFriction: weather.shotFriction || 0.24,
     knockbackMultiplier: 1,
     stunBonus: 0,
+    aoeRadiusMultiplier: 1,
+    aoeDamageBonus: 0,
+    ballPierce: 0,
+    clusterStacks: 0,
+    ricochetStacks: 0,
+    vortexStacks: 0,
+    iceTrailStacks: 0,
+    snowpackStacks: 0,
+    mineStacks: 0,
+    shardsStacks: 0,
+    recoilDashStacks: 0,
+    hearthWardStacks: 0,
+    maxHp: 5,
     upgradeCounts: {}, upgradeChoices: [],
     rollDistance: 0, shotsFired: 0, ballHits: 0,
-    shake: 0, hitStop: 0, paused: false
+    shake: 0, hitStop: 0, paused: false,
+    waveClearDelay: 0, waveClearStarted: false, slowMoTimer: 0, wasBossWave: false,
+    hintTimer: 0, multiKillCount: 0, multiKillTimer: 0, dashTrailTimer: 0
   }
   keys.clear()
   accumulator = 0
+  cutscenes.stop()
   setRollSound(0, 0)
   setPaused(false)
   resetShaderVfx(shaderVfx)
   setRoom(s.roomOrder[0])
-  overlay.hidden = false
-  document.querySelector('#title').textContent = 'Keep the flame alive'
-  document.querySelector('#message').textContent = `Hold left mouse and move over fresh snow to grow a snowball. Release toward your cursor to toss, throw overhead, or shove as it grows. Survive ${TOTAL_WAVES} waves. ${weather.name}: ${weather.description} Replay with ?seed=${seedLabel()}.`
-  const actions = document.querySelector('#actions')
-  actions.replaceChildren()
-  const startButton = document.createElement('button')
-  startButton.className = 'start'
-  startButton.id = 'start'
-  startButton.disabled = !spritesReady
-  startButton.textContent = spritesReady ? 'Start run' : 'Loading…'
-  startButton.addEventListener('click', begin)
-  actions.append(startButton)
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
+  overlay.hidden = true
+  if (titleStartBtn) {
+    titleStartBtn.disabled = !spritesReady
+    titleStartBtn.textContent = spritesReady ? 'Start' : 'Loading…'
+  }
+  syncTitleUi()
+  hideCallout()
   hud()
 }
 
@@ -294,10 +481,7 @@ function findOpenSpot(x, y, r, avoid = null, gap = 0) {
 }
 
 function spawnBall() {
-  if (s.balls.length >= MAX_BALLS) {
-    hint.textContent = `You can roll up to ${MAX_BALLS} balls at once`
-    return false
-  }
+  if (s.balls.length >= MAX_BALLS) return false
   const r = 5
   const p = s.p
   const sideX = -p.faceY
@@ -313,10 +497,7 @@ function spawnBall() {
       s.balls.every(b => Math.hypot(x - b.x, y - b.y) >= r + b.size + 2)
     if (clear) { spot = { x, y }; break }
   }
-  if (!spot) {
-    hint.textContent = 'No room underfoot for a snowball'
-    return false
-  }
+  if (!spot) return false
   s.balls.push({
     id: s.nextBallId++, x: spot.x, y: spot.y, prevX: spot.x, prevY: spot.y, size: r,
     vx: 0, vy: 0, rotation: 0,
@@ -339,6 +520,18 @@ function setRoom(index) {
   s.nextBallId = 1
   s.enemies = []
   s.hazards = []
+  s.icePatches = []
+  s.playerShards = []
+  s.vacuumFlecks = []
+  s.popups = []
+  s.dashTrailTimer = 0
+  s.waveClearDelay = 0
+  s.waveClearStarted = false
+  s.slowMoTimer = 0
+  s.wasBossWave = false
+  s.multiKillCount = 0
+  s.multiKillTimer = 0
+  hideCallout()
   const layout = ROOM_LAYOUTS[index % ROOM_LAYOUTS.length]
   s.room = index % ROOM_LAYOUTS.length
   s.roomName = layout.name
@@ -426,23 +619,25 @@ function ballVolumeLiters(radius) {
 
 function volumeBarPercent(radius) {
   if (radius <= 0) return 0
-  if (radius < 11) return Math.min(28, (radius / 11) * 28)
-  if (radius < 21) return 28 + ((radius - 11) / 10) * 34
-  return Math.min(100, 62 + ((radius - 21) / Math.max(1, MAX_BALL_SIZE - 21)) * 38)
+  if (radius < 13) return Math.min(25, (radius / 13) * 25)
+  if (radius < 23) return 25 + ((radius - 13) / 10) * 25
+  if (radius < 31) return 50 + ((radius - 23) / 8) * 25
+  return Math.min(100, 75 + ((radius - 31) / Math.max(1, MAX_BALL_SIZE - 31)) * 25)
 }
 
 function tierLabel(radius) {
   if (radius <= 0) return 'Empty'
-  if (radius < 11) return 'Toss'
-  if (radius < 21) return 'Overhead'
-  return 'Shove'
+  if (radius < 13) return 'Toss'
+  if (radius < 23) return 'Overhead'
+  if (radius < 31) return 'Shove'
+  return 'Avalanche'
 }
 
 function hud() {
   if (waveUI) waveUI.textContent = `${Math.min(s.wave, TOTAL_WAVES)} / ${TOTAL_WAVES}`
   if (healthUI) {
     const litCount = Math.max(0, s.p.hp)
-    const totalPips = Math.max(5, litCount)
+    const totalPips = Math.max(s.maxHp || 5, litCount)
     const key = `${litCount}/${totalPips}`
     if (key !== lastHealthKey) {
       lastHealthKey = key
@@ -478,6 +673,7 @@ function hud() {
   }
   if (volumeTierUI) volumeTierUI.textContent = tier
   if (volumeBarFillUI) volumeBarFillUI.style.width = `${volumeBarPercent(gaugeRadius).toFixed(1)}%`
+  if (volumeHudUI) volumeHudUI.classList.toggle('is-colossal', gaugeRadius >= 31)
 }
 
 function enemySpot(r) {
@@ -513,8 +709,42 @@ function damagePlayer(nx, ny, knockback = 24) {
   if (s.env) spawnSnowBurst(s.env, s.p.x, s.p.y - 6, 8, 90, 'ember')
   triggerVfx(shaderVfx, { type: 'damage', intensity: 0.9, x: s.p.x, y: s.p.y })
   triggerVfx(shaderVfx, { type: 'shockwave', x: s.p.x, y: s.p.y, radius: 76, color: '#ff6e6e', distort: 0.72 })
+  if ((s.hearthWardStacks || 0) > 0 && s.p.hp > 0) {
+    const wardR = 135 + (s.hearthWardStacks - 1) * 35
+    triggerVfx(shaderVfx, { type: 'shockwave', x: s.p.x, y: s.p.y, radius: wardR, color: '#ffb84d', distort: 1.05, heavy: true })
+    triggerVfx(shaderVfx, { type: 'burst', x: s.p.x, y: s.p.y, radius: wardR * 0.72, color: '#ffd27d', count: 14, heavy: true })
+    if (s.env) {
+      spawnSnowBurst(s.env, s.p.x, s.p.y, 18, 155, 'ember')
+      spawnSnowBurst(s.env, s.p.x, s.p.y, 14, 140, 'heavy_shatter')
+    }
+    for (const e of [...s.enemies]) {
+      const dx = e.x - s.p.x
+      const dy = e.y - s.p.y
+      const dist = Math.hypot(dx, dy)
+      if (dist <= wardR + e.r) {
+        const ux = dist > 0.001 ? dx / dist : 1
+        const uy = dist > 0.001 ? dy / dist : 0
+        const kScale = e.boss ? 0.35 : 1
+        e.vx += ux * 280 * kScale
+        e.vy += uy * 280 * kScale
+        e.stun = Math.max(e.stun || 0, e.boss ? 0.35 : 0.9)
+        e.flash = 0.2
+        e.hp -= 2
+        if (e.hp <= 0) {
+          s.enemies = s.enemies.filter(enemy => enemy !== e)
+          s.kills++
+          triggerVfx(shaderVfx, { type: 'burst', x: e.x, y: e.y, radius: e.r + 30, color: '#a8ecff', count: 10 })
+        }
+      }
+    }
+  }
   if (s.p.hp <= 0) {
-    finish('lost', 'Your flame went out', 'The cold caught up. Keep moving, and watch for enemy attack windups.', 'Play again')
+    startTransition('death_out', 5.0, () => {
+      startCutscene('defeat', () => {
+        if (!s) return
+        finish('lost', 'Out went the flame', 'Little Flame shivered in the winter cold. Keep moving, and watch for enemy attack windups.', 'Play again')
+      })
+    })
   }
 }
 
@@ -530,13 +760,21 @@ const enemyEnv = {
   resolveArenaBounds,
   lineClear,
   damagePlayer,
-  onVfx: event => triggerVfx(shaderVfx, event)
+  onVfx: event => triggerVfx(shaderVfx, event),
+  onHint: text => showCallout(text, 3.0),
+  onPopup: (x, y, text, color, scale) => {
+    addPopup(x, y, text, color, scale)
+    if (text === 'BREAK!') playGuardBreak()
+  }
 }
 
 function spawn() {
   const featured = spawnWaveEnemies(s, enemyEnv)
-  if (featured) {
-    hint.textContent = `${featured.spec.name} (${featured.spec.role}) · ${featured.spec.tip}`
+  s.wasBossWave = s.enemies.some(e => e.boss)
+  if (featured?.spec?.boss) {
+    showCallout(`${featured.spec.name} — ${featured.spec.role}`, 3.2)
+  } else {
+    hideCallout()
   }
 }
 
@@ -566,19 +804,28 @@ function ballPathClear(ax, ay, bx, by, radius) {
 
 function begin() {
   if (!spritesReady || s.mode !== 'title') return
-  s.mode = 'play'
   setPaused(false)
   overlay.hidden = true
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
-  spawn()
+  hideCallout()
+  startCutscene('opening', () => {
+    if (!s) return
+    spawn()
+    hud()
+    startTransition('opening_in', 5.0, () => {
+      if (!s) return
+      s.mode = 'play'
+      hud()
+    })
+  })
 }
 
 function finish(mode, title, message, button) {
   cancelRoll()
   setRollSound(0, 0)
   setPaused(false)
-  keys.clear()
+  freezeInterpolations()
   s.mode = mode
+  syncTitleUi()
   overlay.hidden = false
   document.querySelector('#title').textContent = title
   document.querySelector('#message').textContent = message
@@ -586,17 +833,24 @@ function finish(mode, title, message, button) {
   if (mode === 'upgrade') {
     s.upgradeChoices = shuffleWithRng(UPGRADES.filter(upgrade =>
       (s.upgradeCounts[upgrade.id] || 0) < upgrade.maxStacks &&
-      (!upgrade.requiresMissingHealth || s.p.hp < PLAYER_MAX_HP)
+      (!upgrade.requiresMissingHealth || s.p.hp < (s.maxHp || 5))
     ), s.rng).slice(0, 3)
     for (const [index, upgrade] of s.upgradeChoices.entries()) {
       const b = document.createElement('button')
-      b.className = 'start'
-      b.textContent = `${index + 1}. ${upgrade.name} — ${upgrade.description}`
-      b.style.display = 'block'
-      b.style.width = '100%'
-      b.style.margin = '7px 0'
-      b.style.whiteSpace = 'normal'
-      b.style.textAlign = 'left'
+      b.type = 'button'
+      b.className = 'start upgrade-card'
+      b.style.setProperty('--upgrade-accent', upgrade.accent || '#8ee0ff')
+      const stacks = s.upgradeCounts[upgrade.id] || 0
+      b.innerHTML = `
+        <span class="upgrade-stacks">${stacks}/${upgrade.maxStacks}</span>
+        <span class="upgrade-key">${index + 1}</span>
+        <div class="upgrade-icon" aria-hidden="true">${upgrade.icon || ''}</div>
+        <div class="upgrade-copy">
+          <span class="upgrade-name">${upgrade.name}</span>
+          <span class="upgrade-headline">${upgrade.headline || ''}</span>
+          <span class="upgrade-detail">${upgrade.detail || upgrade.description || ''}</span>
+        </div>
+      `
       b.addEventListener('click', () => chooseUpgrade(index))
       document.querySelector('#actions').append(b)
     }
@@ -616,13 +870,39 @@ function finish(mode, title, message, button) {
 
 function applyUpgrade(upgrade) {
   switch (upgrade.effect) {
+    case 'cluster': s.clusterStacks++; break
+    case 'ricochet': s.ricochetStacks++; break
+    case 'vortex': s.vortexStacks++; break
+    case 'ice_trail': s.iceTrailStacks++; break
+    case 'pierce': s.ballPierce += upgrade.amount; break
+    case 'aoe': s.aoeRadiusMultiplier += upgrade.amount; s.aoeDamageBonus += 2; break
+    case 'snowpack': s.snowpackStacks++; s.growthMultiplier += upgrade.amount; break
+    case 'mine': s.mineStacks++; break
+    case 'shards': s.shardsStacks++; break
+    case 'recoil_dash': s.recoilDashStacks++; break
+    case 'hearth_ward':
+      s.hearthWardStacks++
+      s.maxHp = Math.min(PLAYER_MAX_HP, (s.maxHp || 5) + upgrade.amount)
+      s.p.hp = Math.min(s.maxHp, s.p.hp + 1)
+      break
+    case 'squall_heal':
+      s.p.hp = Math.min(s.maxHp || 5, s.p.hp + upgrade.amount)
+      if (s.snowField) refillAllSnow(s.snowField, 0.72)
+      if (s.env) spawnSnowBurst(s.env, s.p.x, s.p.y, 26, 175, 'heavy_shatter')
+      triggerVfx(shaderVfx, { type: 'shockwave', x: s.p.x, y: s.p.y, radius: 185, color: '#c4f2ff', distort: 0.9, heavy: true })
+      break
     case 'damage': s.damage += upgrade.amount; break
     case 'growth': s.growthMultiplier += upgrade.amount; break
     case 'speed': s.playerSpeedBonus += upgrade.amount; break
+    case 'base_speed': s.baseSpeedBonus += upgrade.amount; break
     case 'shot_speed': s.shotSpeedMultiplier += upgrade.amount; break
     case 'knockback': s.knockbackMultiplier += upgrade.amount; break
     case 'stun': s.stunBonus += upgrade.amount; break
-    case 'heal': s.p.hp = Math.min(PLAYER_MAX_HP, s.p.hp + upgrade.amount); break
+    case 'max_hp':
+      s.maxHp = Math.min(PLAYER_MAX_HP, (s.maxHp || 5) + upgrade.amount)
+      s.p.hp = Math.min(s.maxHp, s.p.hp + 1)
+      break
+    case 'heal': s.p.hp = Math.min(s.maxHp || 5, s.p.hp + upgrade.amount); break
   }
   s.upgradeCounts[upgrade.id] = (s.upgradeCounts[upgrade.id] || 0) + 1
 }
@@ -631,14 +911,28 @@ function chooseUpgrade(index) {
   if (s.mode !== 'upgrade') return
   const upgrade = s.upgradeChoices[index]
   if (!upgrade) return
+  playUpgrade()
   applyUpgrade(upgrade)
   s.wave++
   setRoom(s.roomOrder[s.wave - 1])
-  s.mode = 'play'
   overlay.hidden = true
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
-  spawn()
-  hud()
+  hideCallout()
+  const enterWave = () => {
+    if (!s) return
+    s.mode = 'play'
+    spawn()
+    hud()
+    const accent = upgrade.accent || '#8ee0ff'
+    triggerVfx(shaderVfx, { type: 'burst', x: s.p.x, y: s.p.y, radius: 74, color: accent, count: 12, heavy: true })
+    triggerVfx(shaderVfx, { type: 'shockwave', x: s.p.x, y: s.p.y, radius: 105, color: accent, distort: 0.55 })
+    if (upgrade.effect === 'squall_heal') {
+      if (s.snowField) refillAllSnow(s.snowField, 0.72)
+      if (s.env) spawnSnowBurst(s.env, s.p.x, s.p.y, 28, 180, 'heavy_shatter')
+      triggerVfx(shaderVfx, { type: 'shockwave', x: s.p.x, y: s.p.y, radius: 195, color: '#a8ecff', distort: 0.95, heavy: true })
+      triggerVfx(shaderVfx, { type: 'burst', x: s.p.x, y: s.p.y, radius: 86, color: '#ffb84d', count: 14, heavy: true })
+    }
+  }
+  enterWave()
 }
 
 function closestTouchableBall(extra = 4) {
@@ -660,10 +954,9 @@ function gripBall(b) {
   const d = Math.hypot(dx, dy) || 1
   s.gripNx = dx / d
   s.gripNy = dy / d
-  hint.textContent = `${s.roomName} · ball follows in front · release mouse to throw at cursor`
 }
 
-function queueThrow(ballId, cursorX, cursorY) {
+function queueThrow(ballId, cursorX, cursorY, isTouch = false) {
   const b = s.balls.find(ball => ball.id === ballId && !ball.punched)
   if (!b) return
   const dx = cursorX - s.p.x
@@ -672,16 +965,35 @@ function queueThrow(ballId, cursorX, cursorY) {
   const dirX = d > 1 ? dx / d : s.p.faceX
   const dirY = d > 1 ? dy / d : s.p.faceY
   s.pendingThrow = makeThrow(b, dirX, dirY)
+  s.pendingThrow.isTouch = isTouch
   s.p.vx = s.p.vy = 0
   b.vx = 0
   b.vy = 0
 }
 
 function releaseProjectile(action) {
-  const { ballId, dirX, dirY } = action
+  const { ballId } = action
+  let dirX = action.dirX
+  let dirY = action.dirY
   s.pendingThrow = null
   const b = s.balls.find(ball => ball.id === ballId && !ball.punched)
   if (!b) return
+  if (!action.isTouch) {
+    const cdx = s.cursorX - s.p.x
+    const cdy = s.cursorY - s.p.y
+    const cd = Math.hypot(cdx, cdy)
+    if (cd > 1) {
+      dirX = cdx / cd
+      dirY = cdy / cd
+      const updated = makeThrow(b, dirX, dirY)
+      action.dirX = dirX
+      action.dirY = dirY
+      action.row = updated.row
+      action.flipX = updated.flipX
+      s.p.faceX = dirX
+      s.p.faceY = dirY
+    }
+  }
   s.recovery = action
   // The collider stays on the ground. Start the drawing at the exact mitten
   // position and let it converge on the projectile over the release frame.
@@ -701,9 +1013,44 @@ function releaseProjectile(action) {
   if (s.rollBallId === b.id) s.rollBallId = null
   b.punched = true
   b.rolling = false
+  b.armedMine = false
   b._prevVisualPos = null
   b.vx = dirX * speed
   b.vy = dirY * speed
+  b.pierceLeft = b.size >= 13 ? (s.ballPierce || 0) : 0
+  b.hitIds = b.pierceLeft > 0 ? new Set() : null
+  b.bouncesLeft = (s.ricochetStacks || 0) * 2
+  b.bankMultiplier = 1
+  if ((s.baseSpeedBonus || 0) > 0) s.throwBurstTimer = 0.22
+  if ((s.recoilDashStacks || 0) > 0) {
+    const keyDx = Number(keys.has('d') || keys.has('arrowright')) - Number(keys.has('a') || keys.has('arrowleft'))
+    const keyDy = Number(keys.has('s') || keys.has('arrowdown')) - Number(keys.has('w') || keys.has('arrowup'))
+    const hasTouch = Math.hypot(touchState.moveX, touchState.moveY) > 0.1
+    const rawDx = hasTouch ? touchState.moveX : keyDx
+    const rawDy = hasTouch ? touchState.moveY : keyDy
+    const rawLen = Math.hypot(rawDx, rawDy)
+    const dashDx = rawLen > 0.1 ? rawDx / rawLen : -dirX
+    const dashDy = rawLen > 0.1 ? rawDy / rawLen : -dirY
+    const dashSpeed = 340 + s.recoilDashStacks * 65
+    const startX = s.p.x
+    const startY = s.p.y
+    s.p.vx = dashDx * dashSpeed
+    s.p.vy = dashDy * dashSpeed
+    s.p.inv = Math.max(s.p.inv, 0.22 + (s.recoilDashStacks - 1) * 0.08)
+    s.dashTrailTimer = 0.22
+    if (s.env) spawnSnowBurst(s.env, startX, startY + 8, 9, 105, 'heavy_roll')
+    triggerVfx(shaderVfx, { type: 'burst', x: startX, y: startY, radius: 34, color: '#8eeeff', count: 8 })
+    triggerVfx(shaderVfx, {
+      type: 'beam',
+      x0: startX,
+      y0: startY,
+      x1: startX + dashDx * 54,
+      y1: startY + dashDy * 54,
+      color: '#a8ecff',
+      width: 15,
+      duration: 0.24
+    })
+  }
   const throwX = s.p.x + offset.x
   const throwY = s.p.y + offset.y
   const heavy = action.kind === 'heavy' || b.size >= 22
@@ -773,7 +1120,7 @@ function cancelRoll() {
   s.pendingThrow = null
 }
 
-function releaseRoll(cursorX, cursorY, fire = true) {
+function releaseRoll(cursorX, cursorY, fire = true, isTouch = false) {
   if (!s.mouseHeld) return
   const ballId = s.rollBallId
   s.mouseHeld = false
@@ -783,8 +1130,7 @@ function releaseRoll(cursorX, cursorY, fire = true) {
   s.gripBallId = null
   s.gripGapTime = 0
   s.rollBlocked = false
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
-  if (fire && s.mode === 'play' && ballId != null) queueThrow(ballId, cursorX, cursorY)
+  if (fire && s.mode === 'play' && ballId != null) queueThrow(ballId, cursorX, cursorY, isTouch)
 }
 
 function snowAt(x, y) {
@@ -812,22 +1158,51 @@ function useSnow(b, fromX, fromY, toX, toY) {
 
   const c0 = getSnowballGroundContact(prevVis, b.size)
   const c1 = getSnowballGroundContact(visPos, b.size)
+  const scoopRadius = c1.radius * (1 + (s.snowpackStacks || 0) * 0.4)
+  const groundSnow = snowAt(c1.x, c1.y)
   const carveStrength = Math.min(0.62, Math.max(0.20, distance * 0.14))
-  const available = s.snowField
-    ? carveSnowPath(s.snowField, c0.x, c0.y, c1.x, c1.y, c1.radius, carveStrength)
-    : 1
-  if (s.env && available > 0.05) {
-    const heavyRoll = b.size >= 22
+  let available = 1
+  if (s.snowField) {
+    if (groundSnow < 0.32) {
+      carveBareGroundTrail(s.snowField, c0.x, c0.y, c1.x, c1.y, c1.radius, 0.85)
+      available = groundSnow
+    } else {
+      available = carveSnowPath(s.snowField, c0.x, c0.y, c1.x, c1.y, scoopRadius, carveStrength)
+    }
+  }
+  if (s.env) {
+    const heavyRoll = b.size >= 23
     b._rollSprayDist = (b._rollSprayDist || 0) + distance
     const threshold = heavyRoll ? 11 : 14
     if (b._rollSprayDist >= threshold) {
       b._rollSprayDist = 0
-      if (heavyRoll) {
-        const heavyCount = Math.min(8, 3 + Math.floor((b.size - 20) / 6))
-        spawnSnowBurst(s.env, c1.x, c1.y, heavyCount, 68 + b.size * 1.1, 'heavy_roll')
-      } else {
-        const sprayCount = Math.min(4, 1 + Math.floor(b.size / 16))
-        spawnSnowBurst(s.env, c1.x, c1.y, sprayCount, 42 + b.size * 0.75, 'roll')
+      if (groundSnow < 0.32) {
+        spawnSnowBurst(s.env, c1.x, c1.y, 2, 36, 'step')
+      } else if (available > 0.05) {
+        if ((s.snowpackStacks || 0) > 0) {
+          const fleckCount = 2 + s.snowpackStacks
+          for (let f = 0; f < fleckCount; f++) {
+            const ang = Math.random() * Math.PI * 2
+            const r0 = scoopRadius * (0.75 + Math.random() * 0.55)
+            s.vacuumFlecks.push({
+              x: c1.x + Math.cos(ang) * r0,
+              y: c1.y + Math.sin(ang) * r0,
+              tx: c1.x,
+              ty: c1.y,
+              age: 0,
+              duration: 0.22,
+              r: 1.8 + Math.random() * 1.4
+            })
+          }
+          if (s.vacuumFlecks.length > 48) s.vacuumFlecks.splice(0, s.vacuumFlecks.length - 48)
+        }
+        if (heavyRoll) {
+          const heavyCount = Math.min(8, 3 + Math.floor((b.size - 20) / 6))
+          spawnSnowBurst(s.env, c1.x, c1.y, heavyCount, 68 + b.size * 1.1, 'heavy_roll')
+        } else {
+          const sprayCount = Math.min(4, 1 + Math.floor(b.size / 16))
+          spawnSnowBurst(s.env, c1.x, c1.y, sprayCount, 42 + b.size * 0.75, 'roll')
+        }
       }
     }
   }
@@ -843,18 +1218,85 @@ function useSnow(b, fromX, fromY, toX, toY) {
   }
 }
 
+function spawnIcicleVolley(x, y, dirX, dirY, excludeEnemy = null) {
+  if ((s.shardsStacks || 0) <= 0) return
+  const count = 4 + (s.shardsStacks - 1) * 2
+  const baseAngle = Math.atan2(dirY, dirX)
+  const spread = 0.84
+  triggerVfx(shaderVfx, {
+    type: 'slash',
+    x,
+    y,
+    angle: baseAngle,
+    range: 46,
+    halfAngle: 0.52,
+    color: '#88ecff',
+    duration: 0.2
+  })
+  for (let i = 0; i < count; i++) {
+    const frac = count > 1 ? (i / (count - 1)) - 0.5 : 0
+    const ang = baseAngle + frac * spread
+    s.playerShards.push({
+      x: x + Math.cos(ang) * 8,
+      y: y + Math.sin(ang) * 8,
+      vx: Math.cos(ang) * 460,
+      vy: Math.sin(ang) * 460,
+      r: 5,
+      dmg: 2,
+      life: 0.52,
+      hitIds: excludeEnemy ? new Set([excludeEnemy]) : new Set()
+    })
+  }
+}
+
 function shatterBallEffects(b, hitEnemy = null) {
   const contact = getSnowballGroundContact(b, b.size)
-  const heavy = b.size >= 21
+  const heavy = b.size >= 23
+  const effectiveAoeSize = b.armedMine ? Math.max(18, b.size) : b.size
   playImpact(heavy)
-  const shouldAoe = b.size >= 12 && (b.punched || hitEnemy != null || Math.hypot(b.vx, b.vy) > 40)
+  const shouldAoe = !b.mini && (b.armedMine || (b.size >= 13 && (b.punched || hitEnemy != null || Math.hypot(b.vx, b.vy) > 40)))
   let aoeRadius = 0
   if (shouldAoe) {
-    const aoeResult = applySnowballAoe(s, contact.x, contact.y, b.size, hitEnemy, enemyEnv)
+    const aoeResult = applySnowballAoe(s, contact.x, contact.y, effectiveAoeSize, hitEnemy, enemyEnv)
     aoeRadius = aoeResult.aoeRadius || 0
     for (const h of s.hazards) {
       if (h.kind === 'impact' && !h._snowCratered) h._snowCratered = true
     }
+  }
+  if (!b.mini && b.size >= 13 && (s.clusterStacks || 0) > 0) {
+    const clusterCount = 3 + (s.clusterStacks - 1) * 2
+    const baseAng = Math.atan2(b.vy || s.p.faceY, b.vx || s.p.faceX)
+    triggerVfx(shaderVfx, { type: 'burst', x: b.x, y: b.y, radius: Math.max(36, b.size * 1.7), color: '#8fe6ff', count: 12 })
+    if (s.env) spawnSnowBurst(s.env, b.x, b.y, 12, 125, 'heavy_shatter')
+    for (let i = 0; i < clusterCount; i++) {
+      const ang = baseAng + (i * Math.PI * 2) / clusterCount + 0.25
+      const sx = Math.max(8, Math.min(W - 8, b.x + Math.cos(ang) * (b.size * 0.55 + 6)))
+      const sy = Math.max(8, Math.min(H - 8, b.y + Math.sin(ang) * (b.size * 0.55 + 6)))
+      s.balls.push({
+        id: s.nextBallId++,
+        x: sx, y: sy, prevX: sx, prevY: sy,
+        size: 7,
+        vx: Math.cos(ang) * 330,
+        vy: Math.sin(ang) * 330,
+        rotation: 0,
+        punched: true,
+        rolling: false,
+        rollMs: 0,
+        idleTime: 0,
+        mini: true,
+        miniDamage: 2,
+        bouncesLeft: 0,
+        pierceLeft: 0,
+        hitIds: hitEnemy ? new Set([hitEnemy]) : null
+      })
+    }
+  }
+  if (hitEnemy && !b.mini && (s.shardsStacks || 0) > 0) {
+    const spd = Math.hypot(b.vx, b.vy)
+    const dx = spd > 1 ? b.vx / spd : (hitEnemy.x - s.p.x)
+    const dy = spd > 1 ? b.vy / spd : (hitEnemy.y - s.p.y)
+    const dLen = Math.hypot(dx, dy) || 1
+    spawnIcicleVolley(b.x, b.y, dx / dLen, dy / dLen, hitEnemy)
   }
   if (s.snowField) {
     const craterR = Math.max(b.size * 1.45, aoeRadius * 0.65, 14)
@@ -863,22 +1305,34 @@ function shatterBallEffects(b, hitEnemy = null) {
       : Math.min(0.78, 0.34 + b.size * 0.012)
     craterSnow(s.snowField, contact.x, contact.y, craterR, craterDepth)
   }
+  const aoeUpgraded = (s.aoeRadiusMultiplier || 1) > 1.01
+  const heavyVfx = heavy || b.armedMine || aoeUpgraded
   if (s.env) {
-    const aoeBoost = Math.round(aoeRadius * 0.14)
-    const count = heavy
-      ? Math.min(34, Math.round(14 + b.size * 0.4 + aoeBoost))
+    const aoeBoost = Math.round(aoeRadius * 0.14) + (aoeUpgraded ? 8 : 0)
+    const count = heavyVfx
+      ? Math.min(38, Math.round(14 + b.size * 0.4 + aoeBoost))
       : Math.min(24, Math.round(6 + b.size * 0.35 + aoeBoost))
-    const speed = heavy ? 120 + b.size * 2.5 + aoeRadius * 0.4 : 78 + b.size * 2.1 + aoeRadius * 0.35
-    spawnSnowBurst(s.env, b.x, b.y, count, speed, heavy ? 'heavy_shatter' : 'shatter')
+    const speed = heavyVfx ? 125 + b.size * 2.5 + aoeRadius * 0.4 : 78 + b.size * 2.1 + aoeRadius * 0.35
+    spawnSnowBurst(s.env, b.x, b.y, count, speed, heavyVfx ? 'heavy_shatter' : 'shatter')
+  }
+  if (b.armedMine) {
+    triggerVfx(shaderVfx, {
+      type: 'rune',
+      x: b.x,
+      y: b.y,
+      radius: Math.max(58, aoeRadius * 1.05),
+      color: '#64e5ff',
+      duration: 0.42
+    })
   }
   triggerVfx(shaderVfx, {
     type: 'burst',
     x: b.x,
     y: b.y,
-    radius: Math.max(heavy ? 48 : 24, b.size * (heavy ? 2.05 : 1.55), aoeRadius * 0.85),
-    color: heavy ? '#dff7ff' : '#9ee4ff',
-    count: heavy ? 12 : Math.min(10, Math.round(6 + b.size * 0.2)),
-    heavy
+    radius: Math.max(heavyVfx ? 52 : 24, b.size * (heavyVfx ? 2.1 : 1.55), aoeRadius * 0.9),
+    color: b.mini ? '#8fe6ff' : b.armedMine ? '#64e5ff' : heavyVfx ? '#dff7ff' : '#9ee4ff',
+    count: b.mini ? 6 : aoeUpgraded ? 14 : heavyVfx ? 12 : Math.min(10, Math.round(6 + b.size * 0.2)),
+    heavy: heavyVfx && !b.mini
   })
   if (b.punched || b.size >= 12 || aoeRadius > 0) {
     triggerVfx(shaderVfx, {
@@ -886,9 +1340,9 @@ function shatterBallEffects(b, hitEnemy = null) {
       x: b.x,
       y: b.y,
       radius: Math.max(b.size * 2.2, aoeRadius, 36),
-      color: '#9ee4ff',
-      distort: heavy ? 1.15 : Math.min(0.95, 0.38 + b.size * 0.016),
-      heavy
+      color: b.armedMine ? '#64e5ff' : '#9ee4ff',
+      distort: heavyVfx ? 1.15 : Math.min(0.95, 0.38 + b.size * 0.016),
+      heavy: heavyVfx && !b.mini
     })
   }
   if (heavy) {
@@ -1001,7 +1455,6 @@ function updateBalls(dt, pushing) {
           Math.hypot(target.x - s.p.x - s.gripNx * reach, target.y - s.p.y - s.gripNy * reach) > 2)) {
         s.pendingThrow = null
         b.vx = b.vy = 0
-        hint.textContent = `${s.roomName} · turn blocked · get beside the ball to try again`
         continue
       }
       if (!clearPath) {
@@ -1015,7 +1468,6 @@ function updateBalls(dt, pushing) {
             s.gripBallId = null
             s.rollBallId = null
             s.rollBlocked = true
-            hint.textContent = `${s.roomName} · ball caught on a wall; release and re-grip from another side`
           }
         }
       } else if (!pendingThrow) {
@@ -1061,9 +1513,51 @@ function updateBalls(dt, pushing) {
     b._prevVisualPos = null
     const nextX = b.x + b.vx * dt
     const nextY = b.y + b.vy * dt
-    const outOfBounds = nextX < b.size || nextX > W - b.size || nextY < b.size || nextY > H - b.size
-    const hitsWall = s.walls.some(w => circleHitsWall(nextX, nextY, b.size, w))
+    const hitLeft = nextX < b.size
+    const hitRight = nextX > W - b.size
+    const hitTop = nextY < b.size
+    const hitBottom = nextY > H - b.size
+    const outOfBounds = hitLeft || hitRight || hitTop || hitBottom
+    const hitWallObj = s.walls.find(w => circleHitsWall(nextX, nextY, b.size, w))
+    const hitsWall = Boolean(hitWallObj)
     if (b.punched && (outOfBounds || hitsWall)) {
+      if (!b.mini && (b.bouncesLeft || 0) > 0) {
+        if (hitLeft || hitRight) b.vx = -b.vx
+        if (hitTop || hitBottom) b.vy = -b.vy
+        if (hitWallObj) {
+          const qx = Math.max(hitWallObj.x, Math.min(hitWallObj.x + hitWallObj.w, b.x))
+          const qy = Math.max(hitWallObj.y, Math.min(hitWallObj.y + hitWallObj.h, b.y))
+          const rdx = b.x - qx
+          const rdy = b.y - qy
+          const rd = Math.hypot(rdx, rdy)
+          if (rd > 0.001) {
+            const nx = rdx / rd
+            const ny = rdy / rd
+            const dot = b.vx * nx + b.vy * ny
+            if (dot < 0) {
+              b.vx -= 2 * dot * nx
+              b.vy -= 2 * dot * ny
+            }
+          } else {
+            b.vx = -b.vx
+            b.vy = -b.vy
+          }
+        }
+        b.x = Math.max(b.size, Math.min(W - b.size, b.x))
+        b.y = Math.max(b.size, Math.min(H - b.size, b.y))
+        resolveCircleWalls(b, b.size)
+        resolveArenaBounds(b, b.size)
+        b.vx *= 1.3
+        b.vy *= 1.3
+        b.bankMultiplier = (b.bankMultiplier || 1) * 1.3
+        b.bouncesLeft--
+        playRicochet()
+        if (s.env) spawnSnowBurst(s.env, b.x, b.y, 9, 120, 'shatter')
+        const bounceAng = Math.atan2(b.vy, b.vx)
+        triggerVfx(shaderVfx, { type: 'shield', x: b.x, y: b.y, angle: bounceAng, radius: Math.max(24, b.size * 1.5), color: '#ffe08a', duration: 0.28 })
+        triggerVfx(shaderVfx, { type: 'burst', x: b.x, y: b.y, radius: Math.max(24, b.size * 1.45), color: '#ffe08a', count: 9 })
+        continue
+      }
       breakSet.add(b)
       shatterSet.add(b)
       continue
@@ -1101,13 +1595,27 @@ function updateBalls(dt, pushing) {
     if (b.punched && travel > 0.5 && s.snowField) {
       const c0 = getSnowballGroundContact({ x: oldX, y: oldY }, b.size)
       const c1 = getSnowballGroundContact(b, b.size)
-      carveSnowPath(s.snowField, c0.x, c0.y, c1.x, c1.y, Math.max(5, c1.radius * 0.72), 0.16)
+      const groundSnow = snowAt(c1.x, c1.y)
+      if (groundSnow < 0.32) {
+        carveBareGroundTrail(s.snowField, c0.x, c0.y, c1.x, c1.y, Math.max(5, c1.radius * 0.72), 0.85)
+      } else {
+        carveSnowPath(s.snowField, c0.x, c0.y, c1.x, c1.y, Math.max(5, c1.radius * 0.72), 0.16)
+      }
       if (s.env) {
         b._rollSprayDist = (b._rollSprayDist || 0) + travel
         if (b._rollSprayDist >= 26) {
           b._rollSprayDist = 0
-          spawnSnowBurst(s.env, c1.x, c1.y, 2, 55, 'roll')
+          spawnSnowBurst(s.env, c1.x, c1.y, 2, groundSnow < 0.32 ? 36 : 55, groundSnow < 0.32 ? 'step' : 'roll')
         }
+      }
+    }
+    if ((s.iceTrailStacks || 0) > 0 && b.punched && !b.mini && travel > 0.2) {
+      b._icePatchDist = (b._icePatchDist || 0) + travel
+      if (b._icePatchDist >= 24) {
+        b._icePatchDist = 0
+        const dur = 3.5 + s.iceTrailStacks * 1.2
+        s.icePatches.push({ x: b.x, y: b.y, r: Math.max(18, b.size * 1.15), time: dur, maxTime: dur })
+        if (s.icePatches.length > 48) s.icePatches.shift()
       }
     }
     resolveCircleWalls(b, b.size, 0.04)
@@ -1123,6 +1631,7 @@ function updateBalls(dt, pushing) {
     if (breakSet.has(b)) continue
     const speed = Math.hypot(b.vx, b.vy)
     for (const e of [...s.enemies]) {
+      if (b.hitIds?.has(e)) continue
       const d = Math.hypot(b.x - e.x, b.y - e.y)
       if (d < b.size + e.r) {
         const hit = applyEnemyHit(s, e, b, speed, enemyEnv)
@@ -1134,12 +1643,70 @@ function updateBalls(dt, pushing) {
             s.gripGapTime = 0
           }
           if (s.rollBallId === b.id) s.rollBallId = null
+          break
+        } else if (b.punched && !b.mini && b.size >= 13 && (b.pierceLeft || 0) > 0) {
+          b.pierceLeft--
+          if (!b.hitIds) b.hitIds = new Set()
+          b.hitIds.add(e)
+          const contact = getSnowballGroundContact(b, b.size)
+          const aoeRes = applySnowballAoe(s, contact.x, contact.y, b.size, e, enemyEnv)
+          for (const h of s.hazards) {
+            if (h.kind === 'impact' && !h._snowCratered) h._snowCratered = true
+          }
+          if ((s.shardsStacks || 0) > 0) {
+            const spd = Math.hypot(b.vx, b.vy) || 1
+            spawnIcicleVolley(b.x, b.y, b.vx / spd, b.vy / spd, e)
+          }
+          playImpact(b.size >= 23)
+          if (s.env) spawnSnowBurst(s.env, b.x, b.y, 10, 105, b.size >= 23 ? 'heavy_shatter' : 'shatter')
+          const pierceSpd = Math.hypot(b.vx, b.vy) || 1
+          const pUx = b.vx / pierceSpd
+          const pUy = b.vy / pierceSpd
+          triggerVfx(shaderVfx, {
+            type: 'slash',
+            x: b.x,
+            y: b.y,
+            angle: Math.atan2(pUy, pUx),
+            range: Math.max(38, b.size * 1.8),
+            halfAngle: 0.62,
+            color: '#e8fbff',
+            duration: 0.22
+          })
+          triggerVfx(shaderVfx, {
+            type: 'beam',
+            x0: b.x - pUx * 24,
+            y0: b.y - pUy * 24,
+            x1: b.x + pUx * 42,
+            y1: b.y + pUy * 42,
+            color: '#e8fbff',
+            width: Math.max(10, b.size * 0.7),
+            duration: 0.2
+          })
+          triggerVfx(shaderVfx, {
+            type: 'burst',
+            x: b.x,
+            y: b.y,
+            radius: Math.max(28, b.size * 1.6, (aoeRes.aoeRadius || 0) * 0.8),
+            color: '#9ee4ff',
+            count: 10,
+            heavy: b.size >= 23
+          })
+          triggerVfx(shaderVfx, {
+            type: 'shockwave',
+            x: b.x,
+            y: b.y,
+            radius: Math.max(b.size * 2.0, aoeRes.aoeRadius || 38),
+            color: '#9ee4ff',
+            distort: 0.65,
+            heavy: b.size >= 23
+          })
+          continue
         } else {
           breakSet.add(b)
           shatterSet.add(b)
           directHitEnemy.set(b, e)
+          break
         }
-        break
       }
     }
   }
@@ -1195,6 +1762,39 @@ function updateBalls(dt, pushing) {
       }
     }
   }
+  // Blizzard Vortex pull for Medium+ rolling/flying snowballs
+  if ((s.vortexStacks || 0) > 0) {
+    const pullR = 95 + s.vortexStacks * 35
+    const pullForce = (145 + s.vortexStacks * 65) * dt
+    for (const b of s.balls) {
+      if (breakSet.has(b) || b.mini || b.size < 13 || (!b.rolling && !b.punched)) continue
+      for (const e of s.enemies) {
+        const dx = b.x - e.x
+        const dy = b.y - e.y
+        const dist = Math.hypot(dx, dy)
+        if (dist < pullR && dist > b.size + e.r + 4) {
+          const falloff = 1 - dist / pullR
+          const kScale = e.boss ? 0.35 : 1
+          e.x += (dx / dist) * pullForce * falloff * kScale
+          e.y += (dy / dist) * pullForce * falloff * kScale
+          resolveCircleWalls(e, e.r)
+          resolveArenaBounds(e, e.r)
+          if (Math.random() < 0.16 && s.vacuumFlecks.length < 48) {
+            s.vacuumFlecks.push({
+              x: e.x + (Math.random() - 0.5) * e.r,
+              y: e.y + (Math.random() - 0.5) * e.r,
+              tx: b.x,
+              ty: b.y,
+              age: 0,
+              duration: 0.26,
+              r: 1.7 + Math.random() * 1.2
+            })
+          }
+        }
+      }
+    }
+  }
+
   for (const b of s.balls) {
     if (breakSet.has(b)) continue
     const moving = b.rolling || Math.hypot(b.vx, b.vy) > 4
@@ -1207,10 +1807,21 @@ function updateBalls(dt, pushing) {
       b.y <= b.size + 1 || b.y >= H - b.size - 1
     if (moving || touchingPlayer || touchingEnemy || touchingBall || touchingWall || touchingArenaEdge) {
       b.idleTime = 0
+      b.armedMine = false
     } else {
       b.idleTime += dt
-      if (b.idleTime > BALL_IDLE_FADE_DELAY) b.size = Math.max(0.5, b.size * Math.exp(-0.55 * dt))
-      if (b.idleTime >= BALL_IDLE_TIMEOUT) breakSet.add(b)
+      if ((s.mineStacks || 0) > 0 && !b.punched && !b.mini && b.idleTime > 0.65) {
+        b.armedMine = true
+        const trigR = b.size + 42 + s.mineStacks * 16
+        const triggered = s.enemies.some(e => Math.hypot(b.x - e.x, b.y - e.y) <= trigR + e.r)
+        if (triggered) {
+          breakSet.add(b)
+          shatterSet.add(b)
+        }
+      } else {
+        if (b.idleTime > BALL_IDLE_FADE_DELAY) b.size = Math.max(0.5, b.size * Math.exp(-0.55 * dt))
+        if (b.idleTime >= BALL_IDLE_TIMEOUT) breakSet.add(b)
+      }
     }
   }
   for (const b of shatterSet) shatterBallEffects(b, directHitEnemy.get(b) || null)
@@ -1222,15 +1833,78 @@ function update(dt) {
     setRollSound(0, 0)
     return
   }
+  const realDt = dt
+  if ((s.slowMoTimer || 0) > 0) {
+    s.slowMoTimer = Math.max(0, s.slowMoTimer - realDt)
+    dt = realDt * 0.35
+  }
+  if ((s.hintTimer || 0) > 0) {
+    s.hintTimer = Math.max(0, s.hintTimer - realDt)
+    if (s.hintTimer <= 0 && hint) hint.hidden = true
+  }
+  s.multiKillTimer = Math.max(0, (s.multiKillTimer || 0) - realDt)
+  for (let i = s.popups.length - 1; i >= 0; i--) {
+    const pop = s.popups[i]
+    pop.age += realDt
+    pop.y += pop.vy * realDt
+    pop.vy *= Math.exp(-3.8 * realDt)
+    if (pop.age >= pop.duration) s.popups.splice(i, 1)
+  }
   if (s.env) updateEnvironment(s.env, dt, s.weather)
   updateShaderVfx(shaderVfx, dt)
-  s.shake = Math.max(0, (s.shake || 0) - 28 * dt)
+  s.shake = Math.max(0, (s.shake || 0) - 28 * realDt)
+  if (s.mode === 'transition' && s.transition) {
+    setRollSound(0, 0)
+    const tr = s.transition
+    tr.elapsed += realDt
+    const t = Math.max(0, Math.min(1, tr.elapsed / tr.duration))
+    const ease = t * t * (3 - 2 * t)
+    if (s.cam) {
+      if (tr.kind === 'opening_in') {
+        if (tr.elapsed <= 3.6) {
+          s.cam.zoom = 2.35
+        } else {
+          const outT = Math.max(0, Math.min(1, (tr.elapsed - 3.6) / 1.4))
+          const outEase = outT * outT * (3 - 2 * outT)
+          s.cam.zoom = 2.35 + (CAMERA_ZOOM - 2.35) * outEase
+        }
+        if (tr.elapsed >= 1.4 && tr.windBeat < 1) {
+          tr.windBeat = 1
+          if (s.env) spawnSnowBurst(s.env, s.p.x - 140, s.p.y + 40, 22, 230, 'wind')
+          triggerVfx(shaderVfx, { type: 'beam', x: s.p.x - 260, y: s.p.y - 30, x2: s.p.x + 280, y2: s.p.y + 110, color: '#d8f0ff', width: 16 })
+        }
+        if (tr.elapsed >= 2.9 && !tr.flared) {
+          tr.flared = true
+          triggerVfx(shaderVfx, { type: 'burst', x: s.p.x, y: s.p.y - 8, radius: 78, color: '#ffb84d', count: 14, heavy: true })
+        }
+      } else if (tr.kind === 'death_out') {
+        s.cam.zoom = CAMERA_ZOOM + (2.45 - CAMERA_ZOOM) * ease
+      } else if (tr.kind === 'win_out') {
+        s.cam.zoom = 2.25 + (2.05 - 2.25) * ease
+        if (t >= 0.34) {
+          s.p.y -= 16 * realDt
+          s.p.prevY = s.p.y
+          tr.stepTimer = (tr.stepTimer || 0) - realDt
+          if (tr.stepTimer <= 0 && s.snowField) {
+            tr.stepTimer = 0.42
+            tr.stepSide = -(tr.stepSide || 1)
+            stampFootprint(s.snowField, s.p.x + tr.stepSide * 5, s.p.y + 8, 0, -1, tr.stepSide)
+          }
+        }
+      }
+      const c = clampCam(s.p.x, s.p.y, s.cam.zoom)
+      s.cam.x = s.cam.prevX = c.x
+      s.cam.y = s.cam.prevY = c.y
+    }
+    if (tr.elapsed >= tr.duration) finishTransition()
+    return
+  }
   if (s.mode !== 'play') {
     setRollSound(0, 0)
     return
   }
   if (s.hitStop > 0) {
-    s.hitStop = Math.max(0, s.hitStop - dt)
+    s.hitStop = Math.max(0, s.hitStop - realDt)
     setRollSound(0, 0)
     return
   }
@@ -1252,7 +1926,12 @@ function update(dt) {
   const activeBall = s.mouseHeld && s.gripBallId === s.rollBallId
     ? s.balls.find(b => b.id === s.rollBallId && !b.punched)
     : null
-  const speedScale = activeBall ? Math.max(0.58, Math.pow(activeBall.size / 5, -0.25)) * (1 + s.playerSpeedBonus) : 1
+  s.throwBurstTimer = Math.max(0, (s.throwBurstTimer || 0) - dt)
+  const burstMult = s.throwBurstTimer > 0 ? 1.32 : 1
+  const baseScale = (1 + (s.baseSpeedBonus || 0)) * burstMult
+  const speedScale = activeBall
+    ? Math.max(0.58, Math.pow(activeBall.size / 5, -0.25)) * (1 + s.playerSpeedBonus) * baseScale
+    : baseScale
   const maxSpeed = PLAYER_MAX_SPEED * speedScale
   const targetVx = moveMag > 0.01 ? moveX / len * maxSpeed : 0
   const targetVy = moveMag > 0.01 ? moveY / len * maxSpeed : 0
@@ -1276,6 +1955,21 @@ function update(dt) {
   }
   if (s.pendingThrow) {
     const pending = s.pendingThrow
+    if (!pending.isTouch) {
+      const cdx = s.cursorX - p.x
+      const cdy = s.cursorY - p.y
+      const cd = Math.hypot(cdx, cdy)
+      if (cd > 1) {
+        pending.dirX = cdx / cd
+        pending.dirY = cdy / cd
+        const pb = s.balls.find(ball => ball.id === pending.ballId)
+        if (pb) {
+          const updated = makeThrow(pb, pending.dirX, pending.dirY)
+          pending.row = updated.row
+          pending.flipX = updated.flipX
+        }
+      }
+    }
     const currentAngle = Math.atan2(p.faceY, p.faceX)
     const targetAngle = Math.atan2(pending.dirY, pending.dirX)
     const angleDelta = Math.atan2(Math.sin(targetAngle - currentAngle), Math.cos(targetAngle - currentAngle))
@@ -1323,7 +2017,6 @@ function update(dt) {
       } else if ((s.scrapeHintTimer || 0) <= 0) {
         s.scrapeHintTimer = 0.45
         if (s.env) spawnSnowBurst(s.env, spawnX, spawnY, 2, 32, 'step')
-        hint.textContent = `${s.roomName} · need fresh snow to start rolling`
       }
     }
   }
@@ -1361,7 +2054,66 @@ function update(dt) {
   updateHazards(s, dt, enemyEnv)
   processImpactCraters()
   if (s.mode !== 'play') return
+  if ((s.dashTrailTimer || 0) > 0) {
+    s.dashTrailTimer = Math.max(0, s.dashTrailTimer - dt)
+    if (s.env && Math.random() < 0.65) spawnSnowBurst(s.env, p.x, p.y + 10, 2, 34, 'step')
+  }
+  for (let i = s.vacuumFlecks.length - 1; i >= 0; i--) {
+    const vf = s.vacuumFlecks[i]
+    vf.age += dt
+    if (vf.age >= vf.duration) s.vacuumFlecks.splice(i, 1)
+  }
+  const killsBeforeBalls = s.kills
   updateBalls(dt, s.mouseHeld)
+  if (s.kills > killsBeforeBalls) {
+    recordKills(s.kills - killsBeforeBalls, s.p.x, s.p.y - 16)
+  }
+  // Update Permafrost Wake ice patches & apply chill to enemies
+  for (let i = s.icePatches.length - 1; i >= 0; i--) {
+    const patch = s.icePatches[i]
+    patch.time -= dt
+    if (patch.time <= 0) {
+      s.icePatches.splice(i, 1)
+      continue
+    }
+    for (const e of s.enemies) {
+      if (Math.hypot(e.x - patch.x, e.y - patch.y) <= patch.r + e.r * 0.6) {
+        e.chillTimer = Math.max(e.chillTimer || 0, 0.6)
+        if (s.env && Math.random() < 0.12) spawnSnowBurst(s.env, e.x, e.y + e.r * 0.4, 1, 26, 'step')
+      }
+    }
+  }
+  // Update player Icicle Volley shards
+  for (let i = s.playerShards.length - 1; i >= 0; i--) {
+    const sh = s.playerShards[i]
+    sh.life -= dt
+    sh.x += sh.vx * dt
+    sh.y += sh.vy * dt
+    const out = sh.x < 0 || sh.x > W || sh.y < 0 || sh.y > H || s.walls.some(w => circleHitsWall(sh.x, sh.y, sh.r, w))
+    if (sh.life <= 0 || out) {
+      s.playerShards.splice(i, 1)
+      continue
+    }
+    for (const e of [...s.enemies]) {
+      if (sh.hitIds.has(e)) continue
+      if (Math.hypot(sh.x - e.x, sh.y - e.y) <= sh.r + e.r) {
+        sh.hitIds.add(e)
+        const chillMult = (e.chillTimer || 0) > 0 ? 1.5 : 1
+        const shardDmg = Math.round(sh.dmg * chillMult)
+        e.hp -= shardDmg
+        e.flash = 0.14
+        addPopup(e.x, e.y - e.r, String(shardDmg), chillMult > 1 ? '#ffe28a' : '#b8eeff', 0.92)
+        if (s.env) spawnSnowBurst(s.env, sh.x, sh.y, 4, 70, 'shatter')
+        triggerVfx(shaderVfx, { type: 'burst', x: sh.x, y: sh.y, radius: 22, color: '#9cf0ff', count: 6, duration: 0.22 })
+        if (e.hp <= 0) {
+          s.enemies = s.enemies.filter(enemy => enemy !== e)
+          s.kills++
+          recordKills(1, e.x, e.y - e.r)
+          triggerVfx(shaderVfx, { type: 'burst', x: e.x, y: e.y, radius: e.r + 28, color: '#a8ecff', count: 10 })
+        }
+      }
+    }
+  }
   const rollingBall = s.balls.find(b => b.id === s.rollBallId && b.rolling && !b.punched)
   if (rollingBall) {
     const intensity = Math.min(1, playerMove / Math.max(0.1, PLAYER_MAX_SPEED * dt))
@@ -1381,11 +2133,29 @@ function update(dt) {
     releaseProjectile(s.pendingThrow)
   }
   if (!s.enemies.length) {
-    s.hazards = []
-    if (s.wave >= TOTAL_WAVES) {
-      finish('won', 'Your flame still burns!', `All ${TOTAL_WAVES} waves cleared! Seed ${seedLabel()} · ${s.kills} enemies down · ${Math.round(s.rollDistance)} px rolled · ${s.shotsFired} throws · ${s.ballHits} hits.`, 'Play again')
+    if (!s.waveClearStarted) {
+      s.waveClearStarted = true
+      s.waveClearDelay = s.wasBossWave ? 1.8 : 1.15
+      if (s.wasBossWave) s.slowMoTimer = 0.55
+      playWaveClear(s.wasBossWave)
     } else {
-      finish('upgrade', `Wave ${s.wave} clear`, 'Choose one upgrade. Your seed and weather shape each run; room layouts vary across the 20 waves.', 'Choose upgrade')
+      s.waveClearDelay -= realDt
+      if (s.waveClearDelay <= 0) {
+        s.waveClearStarted = false
+        s.waveClearDelay = 0
+        s.slowMoTimer = 0
+        s.hazards = []
+        if (s.wave >= TOTAL_WAVES) {
+          startTransition('win_out', 5.0, () => {
+            startCutscene('victory', () => {
+              if (!s) return
+              finish('won', 'Her wick still burns!', `All ${TOTAL_WAVES} waves cleared · ${s.kills} foes defeated · ${s.shotsFired} throws`, 'Play again')
+            })
+          })
+        } else {
+          finish('upgrade', `Wave ${s.wave} Clear`, '', 'Choose upgrade')
+        }
+      }
     }
   }
   hud()
@@ -1398,6 +2168,18 @@ function renderPosition(body, alpha) {
 }
 
 function drawBall(b, position, candlePos) {
+  if (b.armedMine) {
+    const pulse = 0.55 + 0.45 * Math.sin(performance.now() * 0.008)
+    ctx.save()
+    ctx.strokeStyle = `rgba(125, 224, 255, ${(0.38 + pulse * 0.34).toFixed(2)})`
+    ctx.lineWidth = 2
+    ctx.setLineDash([5, 4])
+    ctx.beginPath()
+    ctx.arc(position.x, position.y + b.size * 0.25, b.size + 6 + pulse * 3, 0, Math.PI * 2)
+    ctx.stroke()
+    ctx.setLineDash([])
+    ctx.restore()
+  }
   if (s.gripBallId === b.id && s.mouseHeld) {
     ctx.save()
     ctx.strokeStyle = 'rgba(74, 138, 166, 0.38)'
@@ -1420,74 +2202,65 @@ function drawAimGuide(ctx, playerPosition, pose) {
   if (s.mode !== 'play' || s.paused) return
   const heldBall = s.balls.find(b => b.id === (s.pendingThrow?.ballId ?? s.rollBallId) && !b.punched)
   const holding = Boolean(heldBall || s.mouseHeld || touchState.aimActive)
-  const targetX = s.cursorX
-  const targetY = s.cursorY
+  let originX = playerPosition.x
+  let originY = playerPosition.y + 4
+  if (heldBall && pose && (pose.rollId === heldBall.id || (s.pendingThrow?.ballId === heldBall.id && pose.kind))) {
+    const contact = ballContact(pose, heldBall.size)
+    originX = playerPosition.x + contact.x
+    originY = playerPosition.y + contact.y
+  }
+  const dx = s.cursorX - originX
+  const dy = s.cursorY - originY
+  const dist = Math.hypot(dx, dy)
+  const startOffset = heldBall ? heldBall.size + 4 : 16
+  const maxLen = holding ? 150 : 125
+  const endDist = Math.min(dist, startOffset + maxLen)
+  if (endDist <= startOffset + 6) return
+
+  const ux = dx / dist
+  const uy = dy / dist
+  const ax = originX + ux * startOffset
+  const ay = originY + uy * startOffset
+  const bx = originX + ux * endDist
+  const by = originY + uy * endDist
 
   ctx.save()
-  // Minimal cursor ring + center dot
-  const r = 4.5
-  ctx.strokeStyle = 'rgba(39, 29, 48, 0.45)'
-  ctx.lineWidth = 2.2
+  ctx.lineCap = 'round'
+
+  const shadowGrad = ctx.createLinearGradient(ax, ay, bx, by)
+  shadowGrad.addColorStop(0, 'rgba(39, 29, 48, 0.04)')
+  shadowGrad.addColorStop(0.28, holding ? 'rgba(39, 29, 48, 0.34)' : 'rgba(39, 29, 48, 0.22)')
+  shadowGrad.addColorStop(1, 'rgba(39, 29, 48, 0)')
+  ctx.strokeStyle = shadowGrad
+  ctx.lineWidth = holding ? 3.4 : 2.6
   ctx.beginPath()
-  ctx.arc(targetX, targetY, r, 0, Math.PI * 2)
+  ctx.moveTo(ax, ay)
+  ctx.lineTo(bx, by)
   ctx.stroke()
 
-  ctx.strokeStyle = 'rgba(245, 252, 255, 0.85)'
-  ctx.lineWidth = 1.2
+  const lineGrad = ctx.createLinearGradient(ax, ay, bx, by)
+  lineGrad.addColorStop(0, 'rgba(244, 251, 255, 0.08)')
+  lineGrad.addColorStop(0.26, holding ? 'rgba(230, 247, 255, 0.78)' : 'rgba(230, 247, 255, 0.55)')
+  lineGrad.addColorStop(1, 'rgba(180, 232, 255, 0)')
+  ctx.strokeStyle = lineGrad
+  ctx.lineWidth = holding ? 2.0 : 1.6
   ctx.beginPath()
-  ctx.arc(targetX, targetY, r, 0, Math.PI * 2)
+  ctx.moveTo(ax, ay)
+  ctx.lineTo(bx, by)
   ctx.stroke()
 
-  ctx.fillStyle = 'rgba(245, 252, 255, 0.92)'
-  ctx.beginPath()
-  ctx.arc(targetX, targetY, 1.5, 0, Math.PI * 2)
-  ctx.fill()
-
-  // Subtle tiny directional chevron ONLY while actively holding/rolling a snowball
-  if (holding) {
-    let originX = playerPosition.x
-    let originY = playerPosition.y + 4
-    if (heldBall && pose && (pose.rollId === heldBall.id || (s.pendingThrow?.ballId === heldBall.id && pose.kind))) {
-      const contact = ballContact(pose, heldBall.size)
-      originX = playerPosition.x + contact.x
-      originY = playerPosition.y + contact.y
-    }
-    const dx = targetX - originX
-    const dy = targetY - originY
-    const dist = Math.hypot(dx, dy)
-    if (dist > 14) {
-      const ux = dx / dist
-      const uy = dy / dist
-      const chevDist = (heldBall ? heldBall.size : 14) + 14
-      const cx = originX + ux * chevDist
-      const cy = originY + uy * chevDist
-      const ang = Math.atan2(uy, ux)
-      ctx.lineCap = 'round'
-      ctx.lineJoin = 'round'
-      ctx.strokeStyle = 'rgba(39, 29, 48, 0.42)'
-      ctx.lineWidth = 2.8
-      ctx.beginPath()
-      ctx.moveTo(cx + Math.cos(ang + 2.4) * 5.5, cy + Math.sin(ang + 2.4) * 5.5)
-      ctx.lineTo(cx + Math.cos(ang) * 2.5, cy + Math.sin(ang) * 2.5)
-      ctx.lineTo(cx + Math.cos(ang - 2.4) * 5.5, cy + Math.sin(ang - 2.4) * 5.5)
-      ctx.stroke()
-
-      ctx.strokeStyle = 'rgba(245, 252, 255, 0.88)'
-      ctx.lineWidth = 1.4
-      ctx.stroke()
-    }
-  }
   ctx.restore()
 }
 
 function draw(alpha = 1) {
   ctx.clearRect(0, 0, W, H)
+  const drawAlpha = (s.mode === 'play' && !s.paused) ? alpha : 1
   const p = s.p
-  const playerPosition = renderPosition(p, alpha)
+  const playerPosition = renderPosition(p, drawAlpha)
   const camZoom = s.cam ? s.cam.zoom : 1
-  const camX = s.cam ? ((s.cam.prevX ?? s.cam.x) + (s.cam.x - (s.cam.prevX ?? s.cam.x)) * alpha) : W * 0.5
-  const camY = s.cam ? ((s.cam.prevY ?? s.cam.y) + (s.cam.y - (s.cam.prevY ?? s.cam.y)) * alpha) : H * 0.5
-  const shakeMag = s.shake || 0
+  const camX = s.cam ? ((s.cam.prevX ?? s.cam.x) + (s.cam.x - (s.cam.prevX ?? s.cam.x)) * drawAlpha) : W * 0.5
+  const camY = s.cam ? ((s.cam.prevY ?? s.cam.y) + (s.cam.y - (s.cam.prevY ?? s.cam.y)) * drawAlpha) : H * 0.5
+  const shakeMag = (s.mode === 'play' && !s.paused) ? (s.shake || 0) : 0
   const shakeX = shakeMag > 0.1 ? (Math.sin(performance.now() * 0.085) * shakeMag) : 0
   const shakeY = shakeMag > 0.1 ? (Math.cos(performance.now() * 0.113) * shakeMag * 0.8) : 0
 
@@ -1504,10 +2277,38 @@ function draw(alpha = 1) {
     ctx.fillRect(0, 0, W, H)
   }
 
-  // 2) Courtyard backdrop, warm candle glow, and angled wall shadows
+  // 2) Courtyard backdrop, warm candle glow, Permafrost ice patches, and angled wall shadows
   if (s.env) {
     drawEnvironmentBackdrop(ctx, s.env)
-    drawCandleGlow(ctx, playerPosition, p.hp, PLAYER_MAX_HP, s.env.time)
+    drawCandleGlow(ctx, playerPosition, p.hp, Math.max(1, s.maxHp || 5), s.env.time)
+  }
+  if (s.icePatches.length) {
+    const nowSec = performance.now() * 0.001
+    ctx.save()
+    for (const patch of s.icePatches) {
+      const fade = Math.min(1, patch.time / Math.min(1, patch.maxTime))
+      const grad = ctx.createRadialGradient(patch.x, patch.y, patch.r * 0.12, patch.x, patch.y, patch.r)
+      grad.addColorStop(0, `rgba(155, 232, 255, ${(0.38 * fade).toFixed(3)})`)
+      grad.addColorStop(0.68, `rgba(98, 192, 238, ${(0.24 * fade).toFixed(3)})`)
+      grad.addColorStop(1, 'rgba(98, 192, 238, 0)')
+      ctx.fillStyle = grad
+      ctx.beginPath()
+      ctx.ellipse(patch.x, patch.y, patch.r, patch.r * 0.78, 0, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.strokeStyle = `rgba(225, 249, 255, ${(0.48 * fade).toFixed(3)})`
+      ctx.lineWidth = 1.1
+      ctx.beginPath()
+      ctx.ellipse(patch.x, patch.y, patch.r * 0.72, patch.r * 0.54, 0, 0, Math.PI * 2)
+      ctx.stroke()
+      // Crystalline micro-glints on frozen slick
+      const glint = 0.45 + 0.55 * Math.sin(nowSec * 5.2 + patch.x * 0.17)
+      ctx.fillStyle = `rgba(244, 253, 255, ${(0.65 * fade * glint).toFixed(3)})`
+      ctx.beginPath()
+      ctx.arc(patch.x + patch.r * 0.28, patch.y - patch.r * 0.18, 1.8, 0, Math.PI * 2)
+      ctx.arc(patch.x - patch.r * 0.34, patch.y + patch.r * 0.12, 1.4, 0, Math.PI * 2)
+      ctx.fill()
+    }
+    ctx.restore()
   }
   for (const w of s.walls) {
     drawWallShadow(ctx, w)
@@ -1527,6 +2328,7 @@ function draw(alpha = 1) {
   const focusPoints = [{ x: playerPosition.x, y: playerPosition.y }]
   const enemyShaderList = []
   const bigBalls = []
+  const mines = []
 
   for (const w of s.walls) {
     renderables.push({
@@ -1537,7 +2339,7 @@ function draw(alpha = 1) {
   }
 
   for (const e of s.enemies) {
-    const enemyPosition = renderPosition(e, alpha)
+    const enemyPosition = renderPosition(e, drawAlpha)
     focusPoints.push({ x: enemyPosition.x, y: enemyPosition.y })
     enemyShaderList.push({
       x: enemyPosition.x,
@@ -1552,7 +2354,7 @@ function draw(alpha = 1) {
     renderables.push({
       sortY: enemyPosition.y + e.r * 0.72,
       order: 1,
-      draw: () => drawEnemy(ctx, e, enemyPosition, alpha)
+      draw: () => drawEnemy(ctx, e, enemyPosition, drawAlpha)
     })
   }
 
@@ -1570,7 +2372,7 @@ function draw(alpha = 1) {
   }
 
   for (const b of s.balls) {
-    const pos = renderPosition(b, alpha)
+    const pos = renderPosition(b, drawAlpha)
     if (pose.rollId === b.id) {
       const contact = ballContact(pose, b.size)
       pos.x = playerPosition.x + contact.x
@@ -1599,7 +2401,9 @@ function draw(alpha = 1) {
         draw: () => drawBall(b, pos, playerPosition)
       })
     }
-    if (b.size >= 22) {
+    const hasVortex = (s.vortexStacks || 0) > 0 && !b.mini && b.size >= 13 && (b.rolling || b.punched)
+    const isBounced = (b.bankMultiplier || 1) > 1.05
+    if (b.size >= 22 || hasVortex || isBounced) {
       bigBalls.push({
         x: pos.x,
         y: pos.y,
@@ -1607,7 +2411,19 @@ function draw(alpha = 1) {
         vy: b.vy,
         radius: b.size,
         rolling: Boolean(b.rolling),
-        punched: Boolean(b.punched)
+        punched: Boolean(b.punched),
+        vortexRadius: hasVortex ? 95 + s.vortexStacks * 35 : 0,
+        upgradeVortex: hasVortex,
+        color: isBounced ? '#ffe08a' : undefined
+      })
+    }
+    if (b.armedMine) {
+      mines.push({
+        x: pos.x,
+        y: pos.y + b.size * 0.22,
+        r: b.size + 42 + (s.mineStacks || 1) * 16,
+        pulse: 0.5 + 0.5 * Math.sin(performance.now() * 0.007 + b.id),
+        color: '#64e5ff'
       })
     }
   }
@@ -1617,7 +2433,12 @@ function draw(alpha = 1) {
     order: 2,
     draw: () => {
       for (const [ball, pos] of playerBehindBalls) drawBall(ball, pos, playerPosition)
-      drawCandle(ctx, pose, playerPosition, p.inv > 0)
+      if (s.mode === 'transition' && s.transition) {
+        const progress = Math.max(0, Math.min(1, s.transition.elapsed / s.transition.duration))
+        drawCandleCutscene(ctx, s.transition.kind, progress, playerPosition)
+      } else {
+        drawCandle(ctx, pose, playerPosition, p.inv > 0)
+      }
       for (const [ball, pos] of playerFrontBalls) drawBall(ball, pos, playerPosition)
     }
   })
@@ -1625,8 +2446,70 @@ function draw(alpha = 1) {
   renderables.sort((a, b) => (a.sortY - b.sortY) || (a.order - b.order))
   for (const item of renderables) item.draw()
 
-  // 5) Active hazards & impact rings
-  drawHazards(ctx, s, alpha)
+  // 5) Active hazards, player icicle shards & impact rings
+  drawHazards(ctx, s, drawAlpha)
+  if (s.playerShards.length) {
+    ctx.save()
+    for (const sh of s.playerShards) {
+      const ang = Math.atan2(sh.vy, sh.vx)
+      ctx.save()
+      ctx.translate(sh.x, sh.y)
+      ctx.rotate(ang)
+      ctx.fillStyle = '#dff8ff'
+      ctx.strokeStyle = '#2c4c70'
+      ctx.lineWidth = 1.4
+      ctx.beginPath()
+      ctx.moveTo(10, 0)
+      ctx.lineTo(-4, 3.6)
+      ctx.lineTo(-8, 0)
+      ctx.lineTo(-4, -3.6)
+      ctx.closePath()
+      ctx.fill()
+      ctx.stroke()
+      ctx.restore()
+    }
+    ctx.restore()
+  }
+  if (s.vacuumFlecks.length) {
+    ctx.save()
+    ctx.lineCap = 'round'
+    for (const vf of s.vacuumFlecks) {
+      const u = Math.min(1, vf.age / vf.duration)
+      const ease = u * u
+      const cx = vf.x + (vf.tx - vf.x) * ease
+      const cy = vf.y + (vf.ty - vf.y) * ease
+      const px = vf.x + (vf.tx - vf.x) * Math.max(0, ease - 0.25)
+      const py = vf.y + (vf.ty - vf.y) * Math.max(0, ease - 0.25)
+      ctx.globalAlpha = (1 - u) * 0.85
+      ctx.strokeStyle = '#dff8ff'
+      ctx.lineWidth = vf.r
+      ctx.beginPath()
+      ctx.moveTo(px, py)
+      ctx.lineTo(cx, cy)
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
+  if (s.popups.length) {
+    ctx.save()
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.lineJoin = 'round'
+    for (const pop of s.popups) {
+      const t = Math.min(1, pop.age / pop.duration)
+      const alpha = t < 0.16 ? t / 0.16 : 1 - Math.pow((t - 0.16) / 0.84, 1.8)
+      const bounce = t < 0.14 ? 0.78 + (t / 0.14) * 0.34 : 1.12 - Math.min(0.12, (t - 0.14) * 0.6)
+      const fontSize = Math.round(13 * pop.scale * bounce)
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha))
+      ctx.font = `900 ${fontSize}px ui-rounded, "Trebuchet MS", system-ui, sans-serif`
+      ctx.strokeStyle = '#241a30'
+      ctx.lineWidth = Math.max(2.6, fontSize * 0.24)
+      ctx.strokeText(pop.text, pop.x, pop.y)
+      ctx.fillStyle = pop.color
+      ctx.fillText(pop.text, pop.x, pop.y)
+    }
+    ctx.restore()
+  }
 
   // 6) Foreground atmosphere (snow spray, parallax falling snow, pine boughs, lanterns, vignette)
   if (s.env) {
@@ -1640,7 +2523,7 @@ function draw(alpha = 1) {
 
   // 8) WebGL post-processing + dynamic lighting + GPU SDF VFX compositor
   const time = s.env ? s.env.time : performance.now() * 0.001
-  const hpRatio = Math.max(0, Math.min(1, p.hp / PLAYER_MAX_HP))
+  const hpRatio = Math.max(0, Math.min(1, p.hp / Math.max(1, s.maxHp || 5)))
   const flameFlicker = 0.92 + 0.08 * Math.sin(time * 11.4) + 0.05 * Math.sin(time * 23.1)
   const lights = [
     {
@@ -1660,14 +2543,15 @@ function draw(alpha = 1) {
   let extraLights = 0
   for (const b of s.balls) {
     if (!b.punched) continue
-    const pos = renderPosition(b, alpha)
+    const pos = renderPosition(b, drawAlpha)
+    const isBounced = (b.bankMultiplier || 1) > 1.05
     projectiles.push({
       x: pos.x,
       y: pos.y,
       vx: b.vx,
       vy: b.vy,
       radius: Math.max(6, b.size * 0.8),
-      color: '#ffe29c'
+      color: b.mini ? '#9cf0ff' : isBounced ? '#ffe08a' : '#d8f4ff'
     })
     if (extraLights < 3) {
       extraLights++
@@ -1675,8 +2559,8 @@ function draw(alpha = 1) {
         x: pos.x,
         y: pos.y,
         radius: 56 + b.size * 1.1,
-        color: [0.95, 0.85, 0.62],
-        intensity: 0.38
+        color: isBounced ? [1.0, 0.86, 0.54] : [0.78, 0.92, 1.0],
+        intensity: isBounced ? 0.45 : 0.34
       })
     }
   }
@@ -1703,6 +2587,15 @@ function draw(alpha = 1) {
     }
   }
 
+  const shards = s.playerShards.map(sh => ({
+    x: sh.x,
+    y: sh.y,
+    vx: sh.vx,
+    vy: sh.vy,
+    r: sh.r,
+    color: '#9cf0ff'
+  }))
+
   renderShaderVfx(shaderVfx, {
     time,
     weatherId: s.weather ? s.weather.id : 'powderfall',
@@ -1712,8 +2605,35 @@ function draw(alpha = 1) {
     lights,
     projectiles,
     bigBalls,
+    mines,
+    shards,
     enemies: enemyShaderList
   })
+
+  if (s.mode === 'transition' && s.transition) {
+    const tr = s.transition
+    ctx.save()
+    if (tr.kind === 'opening_in') {
+      const a = Math.max(0, 1 - tr.elapsed / 0.85)
+      if (a > 0) {
+        ctx.fillStyle = `rgba(11, 22, 48, ${a.toFixed(3)})`
+        ctx.fillRect(0, 0, W, H)
+      }
+    } else if (tr.kind === 'death_out') {
+      const a = Math.max(0, Math.min(1, (tr.elapsed - (tr.duration - 1.1)) / 1.1))
+      if (a > 0) {
+        ctx.fillStyle = `rgba(11, 18, 42, ${a.toFixed(3)})`
+        ctx.fillRect(0, 0, W, H)
+      }
+    } else if (tr.kind === 'win_out') {
+      const a = Math.max(0, Math.min(0.92, ((tr.elapsed - (tr.duration - 1.2)) / 1.2) * 0.92))
+      if (a > 0) {
+        ctx.fillStyle = `rgba(255, 226, 158, ${a.toFixed(3)})`
+        ctx.fillRect(0, 0, W, H)
+      }
+    }
+    ctx.restore()
+  }
 }
 
 function frame(t) {
@@ -1773,14 +2693,12 @@ window.addEventListener('pointercancel', e => {
   if (e.pointerId === touchState.aimPointerId) return
   if (!s.mouseHeld || s.rollPointerId !== e.pointerId) return
   cancelRoll()
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
 })
 
 canvas.addEventListener('lostpointercapture', e => {
   if (e.pointerId === touchState.aimPointerId) return
   if (!s.mouseHeld || s.rollPointerId !== e.pointerId) return
   cancelRoll()
-  hint.textContent = `${s.roomName} · hold mouse + move to roll · release to throw at cursor`
 })
 
 // Top-right Mute & Fullscreen buttons
@@ -1792,6 +2710,13 @@ if (muteBtn) {
     e.stopPropagation()
     toggleMute()
     syncMuteUi()
+  })
+}
+
+if (titleStartBtn) {
+  titleStartBtn.addEventListener('click', () => {
+    unlockAudio()
+    begin()
   })
 }
 
@@ -1826,6 +2751,26 @@ if (pauseMuteBtn) {
     syncMuteUi()
   })
 }
+
+if (quitTitleBtn) {
+  quitTitleBtn.addEventListener('click', () => {
+    unlockAudio()
+    setPaused(false)
+    if (pauseOverlay) pauseOverlay.hidden = true
+    setRollSound(0, 0)
+    reset()
+    syncTitleUi()
+  })
+}
+
+const handleVolumeInput = e => {
+  unlockAudio()
+  const next = Number(e.target.value) / 100
+  setVolume(next)
+  syncMuteUi()
+}
+if (titleVolumeInput) titleVolumeInput.addEventListener('input', handleVolumeInput)
+if (pauseVolumeInput) pauseVolumeInput.addEventListener('input', handleVolumeInput)
 
 if (fullscreenBtn) {
   fullscreenBtn.addEventListener('click', e => {
@@ -1916,7 +2861,7 @@ if (touchAimZone) {
     if (touchAimKnob) touchAimKnob.style.transform = ''
     touchAimZone.classList.remove('is-active')
     touchAimBase?.classList.remove('is-active')
-    if (shouldFire) releaseRoll(targetX, targetY, true)
+    if (shouldFire) releaseRoll(targetX, targetY, true, true)
     else cancelRoll()
   }
   touchAimZone.addEventListener('pointerdown', e => {
@@ -1966,6 +2911,23 @@ if (touchAimZone) {
 window.addEventListener('keydown', e => {
   unlockAudio()
   const k = e.key.toLowerCase()
+  if (s && s.mode === 'transition') {
+    if (k === ' ' || k === 'escape' || k === 'enter') {
+      e.preventDefault()
+      finishTransition()
+    }
+    return
+  }
+  if (s && s.mode === 'cutscene') {
+    if (k === ' ' || k === 'enter') {
+      e.preventDefault()
+      cutscenes.advance()
+    } else if (k === 'escape') {
+      e.preventDefault()
+      cutscenes.skip()
+    }
+    return
+  }
   if (k === 'escape' || k === 'p') {
     if (s && s.mode === 'play') {
       e.preventDefault()
@@ -1996,11 +2958,17 @@ window.addEventListener('blur', () => {
 reset()
 Promise.all([loadCandle(), loadEnemySprites()]).then(() => {
   spritesReady = true
+  if (titleStartBtn) {
+    titleStartBtn.disabled = false
+    titleStartBtn.textContent = 'Start'
+  }
   const start = document.querySelector('#start')
-  start.disabled = false
-  start.textContent = 'Start run'
+  if (start) {
+    start.disabled = false
+    start.textContent = 'Start run'
+  }
   requestAnimationFrame(frame)
 }).catch(error => {
   console.error(error)
-  document.querySelector('#message').textContent = 'Could not load the player sprites. Reload to try again.'
+  if (titleStartBtn) titleStartBtn.textContent = 'Reload to retry'
 })

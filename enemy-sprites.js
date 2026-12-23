@@ -70,7 +70,7 @@ export function drawEnemySprite(ctx, e, position) {
 
   const col = selectColumn(e, spec)
   const { row, flipX } = selectDirection(e, spec)
-  const scale = spec.scale
+  const scale = spec.scale * (e.elite ? 1.16 : 1)
   const cell = spec.cells?.[row]?.[col]
   const sx = cell ? cell[0] : col * spec.frameWidth
   const sy = cell ? cell[1] : row * spec.frameHeight
@@ -84,6 +84,28 @@ export function drawEnemySprite(ctx, e, position) {
 
   ctx.save()
   ctx.translate(position.x, position.y + feetY)
+
+  // Glowing crystalline frost-gold ground aura ring under Elite enemies
+  if (e.elite) {
+    ctx.fillStyle = 'rgba(255, 224, 138, 0.16)'
+    ctx.beginPath()
+    ctx.ellipse(0, 0, e.r * 1.18 * shadowScale, Math.max(5.5, e.r * 0.48 * shadowScale), 0, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(255, 217, 125, 0.78)'
+    ctx.lineWidth = 1.6
+    ctx.beginPath()
+    ctx.ellipse(0, 0, e.r * 1.12 * shadowScale, Math.max(5, e.r * 0.44 * shadowScale), 0, 0, Math.PI * 2)
+    ctx.stroke()
+  }
+
+  // Subtle icy-cyan chill rim when slowed by Permafrost Wake
+  if ((e.chillTimer || 0) > 0) {
+    ctx.strokeStyle = 'rgba(130, 225, 255, 0.82)'
+    ctx.lineWidth = 1.8
+    ctx.beginPath()
+    ctx.ellipse(0, 0, e.r * 1.02 * shadowScale, Math.max(4.5, e.r * 0.38 * shadowScale), 0, 0, Math.PI * 2)
+    ctx.stroke()
+  }
 
   ctx.fillStyle = e.boss ? 'rgba(39,29,48,.28)' : 'rgba(45,50,83,.20)'
   ctx.beginPath()
@@ -117,6 +139,8 @@ export function drawEnemySprite(ctx, e, position) {
     ctx.filter = 'brightness(1.55) saturate(1.4)'
   } else if (e.healFlash > 0) {
     ctx.filter = 'brightness(1.25) hue-rotate(-30deg)'
+  } else if ((e.chillTimer || 0) > 0) {
+    ctx.filter = 'brightness(1.12) saturate(1.35) hue-rotate(175deg)'
   }
   ctx.drawImage(sheet, sx, sy, sw, sh, -px, -py, sw, sh)
   ctx.restore()
@@ -133,8 +157,8 @@ export function drawEnemySprite(ctx, e, position) {
     ctx.restore()
   }
 
-  // Crafted winter-storybook micro health bar for damaged or heavy/shield enemies
-  if (!e.boss && e.maxHp > 1 && (e.hp < e.maxHp || e.maxHp >= 4 || e.type === 'rook')) {
+  // Crafted winter-storybook micro health bar for damaged, elite, or heavy/shield enemies
+  if (!e.boss && e.maxHp > 1 && (e.elite || e.hp < e.maxHp || e.maxHp >= 4 || e.type === 'rook')) {
     if (typeof e._displayHp !== 'number') e._displayHp = e.hp
     if (e._displayHp > e.hp) {
       e._displayHp = Math.max(e.hp, e._displayHp - Math.max(0.03, (e._displayHp - e.hp) * 0.14))
@@ -142,10 +166,10 @@ export function drawEnemySprite(ctx, e, position) {
       e._displayHp = e.hp
     }
 
-    const barW = Math.min(44, Math.max(24, 18 + e.maxHp * 4.5))
-    const barH = 5.5
+    const barW = Math.min(e.elite ? 52 : 44, Math.max(24, 18 + e.maxHp * 3.2))
+    const barH = e.elite ? 6.2 : 5.5
     const bx = position.x - barW / 2
-    const by = position.y - e.r - 15 - liftY
+    const by = position.y - e.r - (e.elite ? 18 : 15) - liftY
     const radius = 3
     const hpRatio = Math.max(0, Math.min(1, e.hp / e.maxHp))
     const ghostRatio = Math.max(0, Math.min(1, e._displayHp / e.maxHp))
@@ -174,11 +198,11 @@ export function drawEnemySprite(ctx, e, position) {
       ctx.fillRect(bx + 0.75, by + 0.75, (barW - 1.5) * ghostRatio, barH - 1.5)
     }
 
-    // Rich frost-crimson to rose gradient fill
+    // Rich frost-crimson to rose gradient fill (golden-rose sheen on elites)
     if (hpRatio > 0) {
       const grad = ctx.createLinearGradient(bx, by, bx + barW, by)
-      grad.addColorStop(0, '#c23552')
-      grad.addColorStop(1, '#f26d82')
+      grad.addColorStop(0, e.elite ? '#d4485c' : '#c23552')
+      grad.addColorStop(1, e.elite ? '#ff9d7a' : '#f26d82')
       ctx.fillStyle = grad
       ctx.fillRect(bx + 0.75, by + 0.75, (barW - 1.5) * hpRatio, barH - 1.5)
       ctx.fillStyle = 'rgba(255, 240, 245, 0.28)'
@@ -195,12 +219,29 @@ export function drawEnemySprite(ctx, e, position) {
     }
     ctx.restore()
 
-    // Crisp 1px ice-silver rim
-    ctx.strokeStyle = 'rgba(205, 232, 250, 0.45)'
-    ctx.lineWidth = 1
+    // Crisp 1px rim (gold trim for elites, ice-silver for regular)
+    ctx.strokeStyle = e.elite ? 'rgba(255, 217, 125, 0.92)' : 'rgba(205, 232, 250, 0.45)'
+    ctx.lineWidth = e.elite ? 1.25 : 1
     ctx.beginPath()
     ctx.roundRect(bx, by, barW, barH, radius)
     ctx.stroke()
+
+    // Tiny golden elite crown diamond above elite health bar
+    if (e.elite) {
+      const cx = position.x
+      const cy = by - 3.6
+      ctx.beginPath()
+      ctx.moveTo(cx, cy - 3.2)
+      ctx.lineTo(cx + 3.2, cy)
+      ctx.lineTo(cx, cy + 3.2)
+      ctx.lineTo(cx - 3.2, cy)
+      ctx.closePath()
+      ctx.fillStyle = '#ffd97d'
+      ctx.fill()
+      ctx.strokeStyle = '#22192c'
+      ctx.lineWidth = 0.9
+      ctx.stroke()
+    }
     ctx.restore()
   }
   return true

@@ -1,6 +1,7 @@
 // Zero-dependency Web Audio API procedural winter SFX & snow-roll synthesizer.
 
 const STORAGE_KEY = 'wintergenjam_muted'
+const VOLUME_STORAGE_KEY = 'wick_snow_volume'
 
 let ctx = null
 let masterGain = null
@@ -11,9 +12,12 @@ let rollGain = null
 let rollSubOsc = null
 let rollSubGain = null
 let muted = false
+let volume = 0.8
 
 try {
   muted = localStorage.getItem(STORAGE_KEY) === '1'
+  const savedVol = parseFloat(localStorage.getItem(VOLUME_STORAGE_KEY))
+  if (Number.isFinite(savedVol)) volume = Math.max(0, Math.min(1, savedVol))
 } catch {}
 
 function ensureContext() {
@@ -24,7 +28,7 @@ function ensureContext() {
     try {
       ctx = new AudioCtx()
       masterGain = ctx.createGain()
-      masterGain.gain.value = muted ? 0 : 0.42
+      masterGain.gain.value = muted ? 0 : 0.42 * volume
       masterGain.connect(ctx.destination)
 
       // Precompute 2s noise buffer for snow crunch, whooshes, and shatters
@@ -92,13 +96,37 @@ export function isMuted() {
   return muted
 }
 
+export function getVolume() {
+  return volume
+}
+
+export function setVolume(nextVolume) {
+  const clamped = Math.max(0, Math.min(1, Number(nextVolume)))
+  volume = Number.isFinite(clamped) ? clamped : 0.8
+  try {
+    localStorage.setItem(VOLUME_STORAGE_KEY, String(volume))
+  } catch {}
+  if (volume > 0 && muted) {
+    muted = false
+    try { localStorage.setItem(STORAGE_KEY, '0') } catch {}
+  } else if (volume === 0 && !muted) {
+    muted = true
+    try { localStorage.setItem(STORAGE_KEY, '1') } catch {}
+  }
+  if (masterGain && ctx) {
+    masterGain.gain.setTargetAtTime(muted ? 0 : 0.42 * volume, ctx.currentTime, 0.02)
+  }
+  if (muted) setRollSound(0, 0)
+  return volume
+}
+
 export function setMuted(nextMuted) {
   muted = Boolean(nextMuted)
   try {
     localStorage.setItem(STORAGE_KEY, muted ? '1' : '0')
   } catch {}
   if (masterGain && ctx) {
-    masterGain.gain.setTargetAtTime(muted ? 0 : 0.42, ctx.currentTime, 0.02)
+    masterGain.gain.setTargetAtTime(muted ? 0 : 0.42 * volume, ctx.currentTime, 0.02)
   }
   if (muted) setRollSound(0, 0)
   return muted
@@ -280,5 +308,104 @@ export function playShield() {
     g.connect(masterGain)
     osc.start(now)
     osc.stop(now + 0.26)
+  }
+}
+
+export function playRicochet() {
+  if (muted) return
+  const ac = ensureContext()
+  if (!ac) return
+  const now = ac.currentTime
+  const osc = ac.createOscillator()
+  const g = ac.createGain()
+  osc.type = 'triangle'
+  osc.frequency.setValueAtTime(1040, now)
+  osc.frequency.exponentialRampToValueAtTime(1780, now + 0.11)
+  g.gain.setValueAtTime(0.18, now)
+  g.gain.exponentialRampToValueAtTime(0.001, now + 0.14)
+  osc.connect(g)
+  g.connect(masterGain)
+  osc.start(now)
+  osc.stop(now + 0.16)
+}
+
+export function playGuardBreak() {
+  if (muted) return
+  const ac = ensureContext()
+  if (!ac || !noiseBuffer) return
+  const now = ac.currentTime
+
+  // Crystalline shatter crack + sub crunch
+  for (const [freq, delay] of [[1480, 0], [1120, 0.03], [780, 0.06]]) {
+    const osc = ac.createOscillator()
+    const g = ac.createGain()
+    osc.type = 'sawtooth'
+    osc.frequency.setValueAtTime(freq, now + delay)
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.55, now + delay + 0.18)
+    g.gain.setValueAtTime(0.14, now + delay)
+    g.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.2)
+    osc.connect(g)
+    g.connect(masterGain)
+    osc.start(now + delay)
+    osc.stop(now + delay + 0.22)
+  }
+
+  const osc = ac.createOscillator()
+  const og = ac.createGain()
+  osc.type = 'sine'
+  osc.frequency.setValueAtTime(140, now)
+  osc.frequency.exponentialRampToValueAtTime(40, now + 0.24)
+  og.gain.setValueAtTime(0.35, now)
+  og.gain.exponentialRampToValueAtTime(0.001, now + 0.26)
+  osc.connect(og)
+  og.connect(masterGain)
+  osc.start(now)
+  osc.stop(now + 0.28)
+}
+
+export function playUpgrade() {
+  if (muted) return
+  const ac = ensureContext()
+  if (!ac) return
+  const now = ac.currentTime
+  const notes = [523.25, 659.25, 783.99, 1046.5]
+  for (let i = 0; i < notes.length; i++) {
+    const t = now + i * 0.055
+    const osc = ac.createOscillator()
+    const g = ac.createGain()
+    osc.type = 'triangle'
+    osc.frequency.setValueAtTime(notes[i], t)
+    g.gain.setValueAtTime(0.001, t)
+    g.gain.linearRampToValueAtTime(0.16, t + 0.015)
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.24)
+    osc.connect(g)
+    g.connect(masterGain)
+    osc.start(t)
+    osc.stop(t + 0.26)
+  }
+}
+
+export function playWaveClear(isBoss = false) {
+  if (muted) return
+  const ac = ensureContext()
+  if (!ac) return
+  const now = ac.currentTime
+  const notes = isBoss
+    ? [392.0, 493.88, 587.33, 783.99, 987.77, 1174.66]
+    : [440.0, 554.37, 659.25, 880.0]
+  const step = isBoss ? 0.085 : 0.07
+  for (let i = 0; i < notes.length; i++) {
+    const t = now + i * step
+    const osc = ac.createOscillator()
+    const g = ac.createGain()
+    osc.type = 'triangle'
+    osc.frequency.setValueAtTime(notes[i], t)
+    g.gain.setValueAtTime(0.001, t)
+    g.gain.linearRampToValueAtTime(isBoss ? 0.2 : 0.16, t + 0.02)
+    g.gain.exponentialRampToValueAtTime(0.001, t + (isBoss ? 0.55 : 0.34))
+    osc.connect(g)
+    g.connect(masterGain)
+    osc.start(t)
+    osc.stop(t + (isBoss ? 0.58 : 0.36))
   }
 }

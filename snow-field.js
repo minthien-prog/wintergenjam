@@ -224,6 +224,8 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
   const delay = new Float32Array(count)
   const grain = new Float32Array(count)
   const iceTex = new Float32Array(count)
+  const scuff = new Float32Array(count)
+  const scuffStreak = new Float32Array(count)
   const wallMask = new Uint8Array(count)
   const activeTiles = new Uint8Array(tileCols * tileRows)
 
@@ -354,6 +356,8 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
     delay,
     grain,
     iceTex,
+    scuff,
+    scuffStreak,
     wallMask,
     activeTiles,
     sparkles,
@@ -382,7 +386,7 @@ export function createSnowField(width, height, walls = [], rng = Math.random, we
 function flushDirtyRect(field) {
   if (!field.dirty || !field.imageData) return
 
-  const { cols, rows, depth, grain, iceTex, imageData } = field
+  const { cols, rows, depth, grain, iceTex, scuff, scuffStreak, imageData } = field
   const data = imageData.data
   const profile = WEATHER_PROFILES[field.weatherId] || WEATHER_PROFILES.powderfall
   const iceThreshold = profile.iceThreshold
@@ -524,6 +528,30 @@ function flushDirtyRect(field) {
         b = lerp(sb, ib, iceMix) + edgeRim * 28
       }
 
+      // Glossy dark-ice skid track (#4e7491) + crisp frost-scratch striations (#a8dcf5) on bare ground
+      const sc = scuff[idx]
+      if (sc > 0.004 && h < 0.36) {
+        const bareVis = clamp((0.36 - h) / 0.14, 0, 1)
+        const sMix = clamp(sc * bareVis * 0.86, 0, 0.90)
+        // Darkened polished dark-ice skid center (#4e7491 = 78, 116, 145) + subtle specular polish
+        const polish = clamp(slopeLit * 0.22 + (iceTex[idx] - 0.45) * 0.20, -0.15, 0.35)
+        const darkR = 78 + polish * 26
+        const darkG = 116 + polish * 30
+        const darkB = 145 + polish * 34
+        r = lerp(r, darkR, sMix)
+        gr = lerp(gr, darkG, sMix)
+        b = lerp(b, darkB, sMix)
+
+        // Crisp bright hairline frost-scratch striations (#a8dcf5 = 168, 220, 245)
+        const st = scuffStreak[idx]
+        if (st > 0.005) {
+          const stMix = clamp(st * bareVis * 0.92, 0, 0.95)
+          r = lerp(r, 168, stMix)
+          gr = lerp(gr, 220, stMix)
+          b = lerp(b, 245, stMix)
+        }
+      }
+
       const p = idx * 4
       data[p] = clamp(r + 0.5, 0, 255)
       data[p + 1] = clamp(gr + 0.5, 0, 255)
@@ -583,8 +611,98 @@ export function snowAt(field, x, y) {
 }
 
 /**
+ * Etch a glossy dark-ice skid track with crisp hairline frost-scratch striations
+ * on bare/scraped ground (depth < 0.32). Leaves ZERO white raised snow berm.
+ */
+export function carveBareGroundTrail(field, x0, y0, x1, y1, radius, strength = 0.85) {
+  if (!field || radius <= 0.5) return
+
+  const cs = field.cellSize
+  const cols = field.cols
+  const rows = field.rows
+  const depth = field.depth
+  const delay = field.delay
+  const scuff = field.scuff
+  const scuffStreak = field.scuffStreak
+  const wallMask = field.wallMask
+
+  const minCX = clamp(Math.floor((Math.min(x0, x1) - radius) / cs), 0, cols - 1)
+  const maxCX = clamp(Math.ceil((Math.max(x0, x1) + radius) / cs), 0, cols - 1)
+  const minCY = clamp(Math.floor((Math.min(y0, y1) - radius) / cs), 0, rows - 1)
+  const maxCY = clamp(Math.ceil((Math.max(y0, y1) + radius) / cs), 0, rows - 1)
+
+  const segX = x1 - x0
+  const segY = y1 - y0
+  const segLenSq = segX * segX + segY * segY
+  const segLen = Math.sqrt(segLenSq)
+  const tx = segLen > 0.001 ? segX / segLen : 1
+  const ty = segLen > 0.001 ? segY / segLen : 0
+  const nx = -ty
+  const ny = tx
+
+  const power = clamp(strength, 0.1, 1.0)
+  let changed = false
+
+  for (let cy = minCY; cy <= maxCY; cy++) {
+    const wy = (cy + 0.5) * cs
+    const rowOff = cy * cols
+    for (let cx = minCX; cx <= maxCX; cx++) {
+      const idx = rowOff + cx
+      if (wallMask[idx]) continue
+      if (depth[idx] >= 0.32) continue
+
+      const wx = (cx + 0.5) * cs
+      let t = 0
+      if (segLenSq > 0.0001) {
+        t = clamp(((wx - x0) * segX + (wy - y0) * segY) / segLenSq, 0, 1)
+      }
+      const px = x0 + segX * t
+      const py = y0 + segY * t
+      const rx = wx - px
+      const ry = wy - py
+      const dist = Math.hypot(rx, ry)
+      if (dist >= radius) continue
+
+      const u = dist / radius
+      const centerProfile = 1 - u * u * Math.sqrt(u)
+      const nextScuff = Math.min(1, Math.max(scuff[idx], power * (0.42 + 0.58 * centerProfile)))
+      if (nextScuff > scuff[idx] + 0.001) {
+        scuff[idx] = nextScuff
+        delay[idx] = Math.max(delay[idx], 4.2)
+        changed = true
+      }
+
+      // Parallel hairline frost-scratch striations aligned with travel direction
+      const lat = rx * nx + ry * ny
+      const along = wx * tx + wy * ty
+      const groove = Math.abs(Math.sin(lat * 0.92 + 0.55))
+      const dash = 0.65 + 0.35 * Math.sin(along * 0.18 + Math.round(lat * 0.35) * 2.1)
+      let streak = 0
+      if (groove > 0.86 && u < 0.86) {
+        streak = clamp(((groove - 0.86) / 0.14) * power * dash * (1 - u * 0.45), 0, 1)
+      } else if (u > 0.80 && u < 0.96) {
+        // Subtle crisp frost-scrape hairline along the outer edge of the skid (flat, no berm)
+        const edgeBand = Math.sin(((u - 0.80) / 0.16) * Math.PI)
+        streak = clamp(edgeBand * 0.52 * power * dash, 0, 0.65)
+      }
+      if (streak > scuffStreak[idx] + 0.002) {
+        scuffStreak[idx] = streak
+        delay[idx] = Math.max(delay[idx], 4.2)
+        changed = true
+      }
+    }
+  }
+
+  if (changed) {
+    markActiveTiles(field, minCX, minCY, maxCX, maxCY)
+    markDirtyRect(field, minCX, minCY, maxCX, maxCY)
+  }
+}
+
+/**
  * Carve a smooth snow trench along segment (x0, y0) -> (x1, y1) and push up
  * realistic displaced snow berms along the outer rim.
+ * Automatically etches glossy dark-ice skid trails on bare ground (depth < 0.32).
  * Returns average available snow collected along the path (0..1).
  */
 export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
@@ -595,6 +713,8 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
   const rows = field.rows
   const depth = field.depth
   const delay = field.delay
+  const scuff = field.scuff
+  const scuffStreak = field.scuffStreak
   const wallMask = field.wallMask
 
   const outerR = radius * 1.38
@@ -614,13 +734,19 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
   const segX = x1 - x0
   const segY = y1 - y0
   const segLenSq = segX * segX + segY * segY
+  const segLen = Math.sqrt(segLenSq)
+  const tx = segLen > 0.001 ? segX / segLen : 1
+  const ty = segLen > 0.001 ? segY / segLen : 0
+  const nx = -ty
+  const ny = tx
   const scoopPower = clamp(strength, 0.05, 1.0)
 
-  // Pass 1: Carve the interior trench with a crisp U-bowl profile & measure displaced snow
+  // Pass 1: Carve snow trench where snow exists, or etch glossy dark-ice skid trail on bare ground
   let availSum = 0
   let availWeight = 0
   let displacedSum = 0
   let trenchCells = 0
+  let snowCells = 0
   let changed = false
 
   for (let cy = minCY; cy <= maxCY; cy++) {
@@ -637,64 +763,95 @@ export function carveSnowPath(field, x0, y0, x1, y1, radius, strength = 0.65) {
       }
       const px = x0 + segX * t
       const py = y0 + segY * t
-      const dist = Math.hypot(wx - px, wy - py)
+      const rx = wx - px
+      const ry = wy - py
+      const dist = Math.hypot(rx, ry)
 
       if (dist < radius) {
         const u = dist / radius
-        // Steep 2-step U-trench profile: crisp snow lip dropping cleanly onto frosty compacted floor
         const u3 = u * u * u
         const profile = 1 - u3
         const cur = depth[idx]
         const avail = clamp((cur - 0.10) / 0.72, 0, 1)
         availSum += avail * profile
         availWeight += profile
+        trenchCells++
 
-        const scoopable = Math.max(0, cur - 0.04)
-        const removed = Math.min(scoopable, (0.24 + scoopable * 0.66) * scoopPower * profile)
-        if (removed > 0.0005) {
-          depth[idx] = Math.max(MIN_DEPTH, cur - removed)
-          delay[idx] = Math.max(delay[idx], 4.8)
-          displacedSum += removed
-          trenchCells++
-          changed = true
+        if (cur < 0.32) {
+          // Bare / scraped ground: etch dark glossy ice skid + crisp frost-scratch striations (no berm)
+          const centerProfile = 1 - u * u * Math.sqrt(u)
+          const barePower = clamp(0.45 + scoopPower * 0.55, 0.45, 1.0)
+          const nextScuff = Math.min(1, Math.max(scuff[idx], barePower * (0.42 + 0.58 * centerProfile)))
+          if (nextScuff > scuff[idx] + 0.001) {
+            scuff[idx] = nextScuff
+            delay[idx] = Math.max(delay[idx], 4.2)
+            changed = true
+          }
+          const lat = rx * nx + ry * ny
+          const along = wx * tx + wy * ty
+          const groove = Math.abs(Math.sin(lat * 0.92 + 0.55))
+          const dash = 0.65 + 0.35 * Math.sin(along * 0.18 + Math.round(lat * 0.35) * 2.1)
+          let streak = 0
+          if (groove > 0.86 && u < 0.86) {
+            streak = clamp(((groove - 0.86) / 0.14) * barePower * dash * (1 - u * 0.45), 0, 1)
+          } else if (u > 0.80 && u < 0.96) {
+            const edgeBand = Math.sin(((u - 0.80) / 0.16) * Math.PI)
+            streak = clamp(edgeBand * 0.52 * barePower * dash, 0, 0.65)
+          }
+          if (streak > scuffStreak[idx] + 0.002) {
+            scuffStreak[idx] = streak
+            delay[idx] = Math.max(delay[idx], 4.2)
+            changed = true
+          }
+        } else {
+          // Fluffy snow: scoop deep U-trench
+          const scoopable = Math.max(0, cur - 0.04)
+          const removed = Math.min(scoopable, (0.24 + scoopable * 0.66) * scoopPower * profile)
+          if (removed > 0.0005) {
+            depth[idx] = Math.max(MIN_DEPTH, cur - removed)
+            delay[idx] = Math.max(delay[idx], 4.8)
+            displacedSum += removed
+            snowCells++
+            changed = true
+          }
         }
       }
     }
   }
 
-  // Pass 2: Push realistic raised snow berms + crisp overhanging snow lip outside the trench rim
-  // Proportional to actual snow displaced so rolling over bare ice won't conjure snow
-  if (displacedSum > 0.001 && trenchCells > 0) {
+  // Pass 2: Push realistic raised snow berms + crisp overhanging snow lip ONLY when real snow was carved
+  if (displacedSum > 0.001 && snowCells > 0 && trenchCells > 0) {
     const avgDisplaced = displacedSum / trenchCells
     const bermBoost = Math.min(0.32, avgDisplaced * 0.76)
 
-    for (let cy = minCY; cy <= maxCY; cy++) {
-      const wy = (cy + 0.5) * cs
-      const rowOff = cy * cols
-      for (let cx = minCX; cx <= maxCX; cx++) {
-        const idx = rowOff + cx
-        if (wallMask[idx]) continue
-        const wx = (cx + 0.5) * cs
+    if (bermBoost > 0.015) {
+      for (let cy = minCY; cy <= maxCY; cy++) {
+        const wy = (cy + 0.5) * cs
+        const rowOff = cy * cols
+        for (let cx = minCX; cx <= maxCX; cx++) {
+          const idx = rowOff + cx
+          if (wallMask[idx]) continue
+          const wx = (cx + 0.5) * cs
 
-        let t = 0
-        if (segLenSq > 0.0001) {
-          t = clamp(((wx - x0) * segX + (wy - y0) * segY) / segLenSq, 0, 1)
-        }
-        const px = x0 + segX * t
-        const py = y0 + segY * t
-        const dist = Math.hypot(wx - px, wy - py)
+          let t = 0
+          if (segLenSq > 0.0001) {
+            t = clamp(((wx - x0) * segX + (wy - y0) * segY) / segLenSq, 0, 1)
+          }
+          const px = x0 + segX * t
+          const py = y0 + segY * t
+          const dist = Math.hypot(wx - px, wy - py)
 
-        if (dist >= bermInner && dist <= outerR) {
-          // Asymmetric ridge peaking sharply near the inner overhanging lip
-          const b = (dist - bermInner) / bermSpan
-          const ridge = Math.sin(Math.pow(b, 0.82) * Math.PI)
-          const add = bermBoost * ridge * ridge
-          if (add > 0.0005) {
-            const next = Math.min(MAX_DEPTH, depth[idx] + add)
-            if (next > depth[idx]) {
-              depth[idx] = next
-              delay[idx] = Math.max(delay[idx], 4.2)
-              changed = true
+          if (dist >= bermInner && dist <= outerR) {
+            const b = (dist - bermInner) / bermSpan
+            const ridge = Math.sin(Math.pow(b, 0.82) * Math.PI)
+            const add = bermBoost * ridge * ridge
+            if (add > 0.0005) {
+              const next = Math.min(MAX_DEPTH, depth[idx] + add)
+              if (next > depth[idx]) {
+                depth[idx] = next
+                delay[idx] = Math.max(delay[idx], 4.2)
+                changed = true
+              }
             }
           }
         }
@@ -877,8 +1034,9 @@ export function updateSnowField(field, dt, weather) {
   const profile = WEATHER_PROFILES[field.weatherId] || WEATHER_PROFILES.powderfall
   const refillStep = profile.refillRate * stepDt
   const settleStep = profile.bermSettleRate * stepDt
+  const scuffFade = Math.max(0.025, profile.refillRate * 0.95) * stepDt
 
-  const { cols, rows, tileCols, tileRows, base, depth, delay, wallMask, activeTiles } = field
+  const { cols, rows, tileCols, tileRows, base, depth, delay, scuff, scuffStreak, wallMask, activeTiles } = field
   let minX = cols
   let minY = rows
   let maxX = -1
@@ -909,17 +1067,37 @@ export function updateSnowField(field, dt, weather) {
             continue
           }
 
+          let cellDirty = false
           const diff = base[idx] - depth[idx]
           if (diff > 0.002) {
             depth[idx] = Math.min(base[idx], depth[idx] + refillStep)
             tileStillActive = true
-            if (cx < minX) minX = cx
-            if (cx > maxX) maxX = cx
-            if (cy < minY) minY = cy
-            if (cy > maxY) maxY = cy
+            cellDirty = true
           } else if (diff < -0.002) {
             depth[idx] = Math.max(base[idx], depth[idx] - settleStep)
             tileStillActive = true
+            cellDirty = true
+          }
+
+          if (scuff[idx] > 0.003) {
+            scuff[idx] = Math.max(0, scuff[idx] - scuffFade)
+            tileStillActive = true
+            cellDirty = true
+          } else if (scuff[idx] > 0) {
+            scuff[idx] = 0
+            cellDirty = true
+          }
+
+          if (scuffStreak[idx] > 0.003) {
+            scuffStreak[idx] = Math.max(0, scuffStreak[idx] - scuffFade * 1.15)
+            tileStillActive = true
+            cellDirty = true
+          } else if (scuffStreak[idx] > 0) {
+            scuffStreak[idx] = 0
+            cellDirty = true
+          }
+
+          if (cellDirty) {
             if (cx < minX) minX = cx
             if (cx > maxX) maxX = cx
             if (cy < minY) minY = cy
@@ -935,6 +1113,54 @@ export function updateSnowField(field, dt, weather) {
   if (maxX >= minX && maxY >= minY) {
     markDirtyRect(field, minX, minY, maxX, maxY)
   }
+}
+
+/**
+ * Trigger an instant arena-wide snowfall squall that replenishes fresh snow across
+ * the courtyard (e.g. for the Rekindled Match upgrade), settling berms and burying skid marks.
+ *
+ * @param {object} field
+ * @param {number} [amount=0.65] Snow depth replenishment amount (0..1+)
+ */
+export function refillAllSnow(field, amount = 0.65) {
+  if (!field || amount <= 0) return
+
+  const { cols, rows, base, depth, delay, scuff, scuffStreak, wallMask } = field
+  const addAmt = Math.max(0, amount)
+  const settleMix = clamp(addAmt * 0.55, 0, 1)
+  const scuffKeep = clamp(1 - addAmt * 1.15, 0, 1)
+  let anyActive = false
+
+  for (let cy = 0; cy < rows; cy++) {
+    const rowOff = cy * cols
+    for (let cx = 0; cx < cols; cx++) {
+      const idx = rowOff + cx
+      if (wallMask[idx]) continue
+
+      const target = base[idx]
+      const cur = depth[idx]
+      if (cur < target) {
+        depth[idx] = Math.min(target, cur + addAmt)
+      } else if (cur > target) {
+        depth[idx] = lerp(cur, target, settleMix)
+      }
+
+      delay[idx] = 0
+      if (scuff[idx] > 0) scuff[idx] *= scuffKeep
+      if (scuffStreak[idx] > 0) scuffStreak[idx] *= scuffKeep
+
+      if (Math.abs(target - depth[idx]) > 0.002 || scuff[idx] > 0.003 || scuffStreak[idx] > 0.003) {
+        anyActive = true
+      }
+    }
+  }
+
+  if (anyActive) {
+    markActiveTiles(field, 0, 0, cols - 1, rows - 1)
+  } else {
+    field.activeTiles.fill(0)
+  }
+  markDirtyRect(field, 0, 0, cols - 1, rows - 1)
 }
 
 /**

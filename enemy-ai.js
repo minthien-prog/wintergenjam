@@ -113,20 +113,25 @@ export function spawnWaveEnemies(s, env) {
   const roster = waveRoster(s.wave, s.rng)
   let featured = null
   for (let i = 0; i < roster.length; i++) {
-    const type = roster[i]
+    const entry = roster[i]
+    const type = typeof entry === 'string' ? entry : entry.type
+    const isElite = typeof entry === 'object' && !!entry.elite
     const spec = ENEMIES[type]
-    const spot = env.enemySpot(spec.radius)
+    const radius = isElite ? Math.round(spec.radius * 1.14) : spec.radius
+    const hp = isElite ? Math.round(spec.hp * 1.65) : spec.hp
+    const spot = env.enemySpot(radius)
     const dir = normalize(s.p.x - spot.x, s.p.y - spot.y, 0, 1)
     const enemy = {
       type,
+      elite: isElite,
       x: spot.x,
       y: spot.y,
       prevX: spot.x,
       prevY: spot.y,
-      r: spec.radius,
-      hp: spec.hp,
-      maxHp: spec.hp,
-      speed: spec.speed * s.weather.enemySpeedMultiplier,
+      r: radius,
+      hp,
+      maxHp: hp,
+      speed: spec.speed * s.weather.enemySpeedMultiplier * (isElite ? 1.06 : 1),
       boss: spec.boss,
       vx: 0,
       vy: 0,
@@ -142,11 +147,12 @@ export function spawnWaveEnemies(s, env) {
       animState: 'idle',
       airborne: 0,
       stun: 0,
+      chillTimer: 0,
       hitCooldown: 0,
       flash: 0,
       shieldFlash: 0,
       healFlash: 0,
-      attackCooldown: 0.55 + i * 0.22,
+      attackCooldown: spec.boss ? 0.35 : 0.24 + i * 0.11,
       attackWindup: 0,
       attackTarget: null,
       activeAction: null,
@@ -155,7 +161,9 @@ export function spawnWaveEnemies(s, env) {
       stuckTimer: 0,
       flankSign: s.rng() < 0.5 ? -1 : 1,
       patternStep: 0,
-      spokePhase: s.rng() * TAU
+      spokePhase: s.rng() * TAU,
+      phase2: false,
+      chainCharges: 0
     }
     s.enemies.push(enemy)
 
@@ -514,7 +522,8 @@ function computeSeparation(s, e) {
 function moveEnemyToward(s, e, dt, goal, env, speedScale = 1) {
   const oldX = e.x
   const oldY = e.y
-  const maxSpeed = e.speed * speedScale
+  const chillScale = (e.chillTimer || 0) > 0 ? 0.5 : 1
+  const maxSpeed = e.speed * speedScale * chillScale
   const directClear = circleLineClear(s, env, e.x, e.y, goal.x, goal.y, e.r + 1)
 
   let next = goal
@@ -655,6 +664,10 @@ function buildRadialAngles(count, phase) {
   return angles
 }
 
+function waveCooldownScale(s) {
+  return clamp(1 - Math.max(0, (s.wave || 1) - 1) * 0.012, 0.78, 1)
+}
+
 function startEnemyAttack(s, e, env) {
   const spec = ENEMIES[e.type]
   const p = s.p
@@ -668,14 +681,14 @@ function startEnemyAttack(s, e, env) {
       if (d > spec.range || !los) return false
       e.faceX = toPlayer.x
       e.faceY = toPlayer.y
-      e.attackTarget = { kind: 'cone', dx: toPlayer.x, dy: toPlayer.y, halfAngle: 0.55, range: spec.range }
+      e.attackTarget = { kind: 'cone', dx: toPlayer.x, dy: toPlayer.y, halfAngle: 0.58, range: spec.range }
       e.attackWindup = spec.windup
       return true
     }
 
     case 'ram': {
       if (d > spec.range || !los) return false
-      const maxLen = Math.min(295, d + 75)
+      const maxLen = Math.min(315, d + 85)
       const dist = clearLength(s.walls, env.W, env.H, e.x, e.y, toPlayer.x, toPlayer.y, maxLen, e.r + 2)
       if (dist < 28) return false
       e.faceX = toPlayer.x
@@ -705,20 +718,21 @@ function startEnemyAttack(s, e, env) {
       if (d > spec.range || !los) return false
       e.faceX = toPlayer.x
       e.faceY = toPlayer.y
-      e.attackTarget = { kind: 'circle', x: e.x, y: e.y, r: 88 }
+      e.attackTarget = { kind: 'circle', x: e.x, y: e.y, r: 96 }
       e.attackWindup = spec.windup
       return true
     }
 
     case 'jack': {
       if (d > spec.range) return false
-      const leadX = clamp(p.x + p.vx * 0.25, e.r + 6, env.W - e.r - 6)
-      const leadY = clamp(p.y + p.vy * 0.25, e.r + 6, env.H - e.r - 6)
+      // Predictive leap targeting leading the player's current velocity by 0.35s
+      const leadX = clamp(p.x + p.vx * 0.35, e.r + 6, env.W - e.r - 6)
+      const leadY = clamp(p.y + p.vy * 0.35, e.r + 6, env.H - e.r - 6)
       const spot = env.findOpenSpot(leadX, leadY, e.r)
       const toSpot = normalize(spot.x - e.x, spot.y - e.y, toPlayer.x, toPlayer.y)
       e.faceX = toSpot.x
       e.faceY = toSpot.y
-      e.attackTarget = { kind: 'leap', x: spot.x, y: spot.y, r: 44 }
+      e.attackTarget = { kind: 'leap', x: spot.x, y: spot.y, r: 46 }
       e.attackWindup = spec.windup
       return true
     }
@@ -727,19 +741,25 @@ function startEnemyAttack(s, e, env) {
       if (d > spec.range || !los) return false
       e.faceX = toPlayer.x
       e.faceY = toPlayer.y
-      e.attackTarget = { kind: 'cone', dx: toPlayer.x, dy: toPlayer.y, halfAngle: 0.95, range: spec.range }
+      e.attackTarget = {
+        kind: 'cone',
+        dx: toPlayer.x,
+        dy: toPlayer.y,
+        halfAngle: e.elite ? Math.PI : 1.0,
+        range: e.elite ? spec.range + 12 : spec.range
+      }
       e.attackWindup = spec.windup
       return true
     }
 
     case 'piper': {
       if (d > spec.range || !los) return false
-      const count = s.wave >= 14 ? 5 : 3
+      const count = s.wave >= 11 ? 5 : 3
       e.faceX = toPlayer.x
       e.faceY = toPlayer.y
       e.attackTarget = {
         kind: 'volley',
-        angles: buildFanAngles(aim, count, 0.24),
+        angles: buildFanAngles(aim, count, 0.22),
         range: spec.range,
         r: 6
       }
@@ -758,7 +778,7 @@ function startEnemyAttack(s, e, env) {
 
     case 'rook': {
       if (d > spec.range || !los) return false
-      e.attackTarget = { kind: 'cone', dx: e.faceX, dy: e.faceY, halfAngle: 0.65, range: spec.range }
+      e.attackTarget = { kind: 'cone', dx: e.faceX, dy: e.faceY, halfAngle: 0.68, range: spec.range }
       e.attackWindup = spec.windup
       return true
     }
@@ -784,46 +804,73 @@ function startEnemyAttack(s, e, env) {
     }
 
     case 'matron': {
-      if (d > spec.range + 40) return false
-      const enraged = e.hp <= e.maxHp * 0.5
+      if (d > spec.range + 65) return false
+      const enraged = e.phase2 || e.hp <= e.maxHp * 0.5
       e.faceX = toPlayer.x
       e.faceY = toPlayer.y
-      if (e.patternStep % 2 === 0 && los) {
+      const phaseWindup = enraged ? spec.windup * 0.82 : spec.windup
+      const pat = e.patternStep % 3
+      if (pat === 0 && los) {
         const count = enraged ? 7 : 5
         e.attackTarget = {
           kind: 'volley',
-          angles: buildFanAngles(aim, count, 0.2),
-          range: 420,
+          angles: buildFanAngles(aim, count, 0.19),
+          range: 435,
           r: 6,
-          speed: 265
+          speed: 295,
+          doubleFan: enraged
         }
-      } else {
-        const count = enraged ? 12 : 8
+      } else if (pat === 1) {
+        const count = enraged ? 12 : 10
         e.spokePhase += Math.PI / count
         e.attackTarget = {
           kind: 'volley',
           angles: buildRadialAngles(count, e.spokePhase),
-          range: 420,
+          range: 435,
           r: 6,
-          speed: 225
+          speed: 245
         }
+      } else {
+        // Pattern 3: Frost Ring Cage — delayed ice blast markers around the player
+        e.attackTarget = { kind: 'circle', x: e.x, y: e.y, r: 62, cage: true, enraged }
       }
       e.patternStep++
-      e.attackWindup = spec.windup
+      e.attackWindup = phaseWindup
       return true
     }
 
     case 'stag': {
-      if (d > spec.range + 45) return false
-      const enraged = e.hp <= e.maxHp * 0.5
+      if (d > spec.range + 70) return false
+      const enraged = e.phase2 || e.hp <= e.maxHp * 0.5
       e.faceX = toPlayer.x
       e.faceY = toPlayer.y
-      const tryCharge = e.patternStep % 2 === 0 && los
-      if (tryCharge) {
-        const maxLen = Math.min(365, d + 100)
+      const phaseWindup = enraged ? spec.windup * 0.82 : spec.windup
+      const pat = e.patternStep % 3
+
+      // Pattern 3: Sovereign Frost Slam when within close-mid range
+      if (pat === 2 && d <= 220) {
+        const count = enraged ? 10 : 8
+        e.spokePhase += Math.PI / count
+        e.attackTarget = {
+          kind: 'circle',
+          x: e.x,
+          y: e.y,
+          r: 86,
+          slam: true,
+          angles: buildRadialAngles(count, e.spokePhase),
+          enraged
+        }
+        e.patternStep++
+        e.attackWindup = phaseWindup * 0.9
+        return true
+      }
+
+      // Pattern 1: Antler Charge + Radial Ice Burst (chains DOUBLE CHARGE in Phase 2)
+      if ((pat === 0 || pat === 2) && los) {
+        const maxLen = Math.min(390, d + 115)
         const dist = clearLength(s.walls, env.W, env.H, e.x, e.y, toPlayer.x, toPlayer.y, maxLen, e.r + 3)
-        if (dist >= 48) {
-          const count = enraged ? 12 : 8
+        if (dist >= 44) {
+          const count = enraged ? 10 : 8
           e.spokePhase += Math.PI / count
           e.attackTarget = {
             kind: 'charge',
@@ -833,18 +880,20 @@ function startEnemyAttack(s, e, env) {
             dy: toPlayer.y,
             r: e.r + 4,
             angles: buildRadialAngles(count, e.spokePhase),
-            shotRange: 260,
-            shotRadius: 6
+            shotRange: 275,
+            shotRadius: 6,
+            chainRemaining: enraged ? 1 : 0
           }
           e.patternStep++
-          e.attackWindup = spec.windup
+          e.attackWindup = phaseWindup
           return true
         }
       }
-      // Ice Blast Barrage
-      e.attackTarget = { kind: 'circle', x: e.x, y: e.y, r: 64, barrage: true, enraged }
+
+      // Pattern 2: Predictive Ice-Blast Cascade
+      e.attackTarget = { kind: 'circle', x: e.x, y: e.y, r: 68, barrage: true, enraged }
       e.patternStep++
-      e.attackWindup = spec.windup * 0.92
+      e.attackWindup = phaseWindup * 0.9
       return true
     }
   }
@@ -855,14 +904,24 @@ function executeEnemyAttack(s, e, env) {
   const spec = ENEMIES[e.type]
   const t = e.attackTarget
   e.attackTarget = null
-  e.attackCooldown = spec.cooldown
-  e.attackAnim = 0.28
+  const enraged = e.boss && (e.phase2 || e.hp <= e.maxHp * 0.5)
+  if (e.type === 'matron') {
+    e.attackCooldown = enraged ? 0.52 : 0.85
+  } else if (e.type === 'stag') {
+    e.attackCooldown = enraged ? 0.45 : 0.8
+  } else {
+    e.attackCooldown = spec.cooldown * waveCooldownScale(s) * (e.elite ? 0.84 : 1)
+    if (e.type === 'jack' && e.elite) {
+      e.attackCooldown = Math.max(1.4, e.attackCooldown)
+    }
+  }
+  e.attackAnim = e.type === 'snap' ? 0.2 : 0.26
   if (!t) return
 
   switch (e.type) {
     case 'snap': {
-      // Slight forward lunge
-      const lungeDist = clearLength(s.walls, env.W, env.H, e.x, e.y, t.dx, t.dy, 16, e.r + 1)
+      // Quick forward lunge-chomp
+      const lungeDist = clearLength(s.walls, env.W, env.H, e.x, e.y, t.dx, t.dy, 20, e.r + 1)
       e.x += t.dx * lungeDist
       e.y += t.dy * lungeDist
       env.resolveCircleWalls(e, e.r)
@@ -880,19 +939,33 @@ function executeEnemyAttack(s, e, env) {
       if (coneHitsPlayer(s, e.x, e.y, t.dx, t.dy, t.range, t.halfAngle, env)) {
         env.damagePlayer(t.dx, t.dy, 22)
       }
+      // Elite Snip: Double-Lunge Chomp!
+      if (e.elite && s.mode === 'play') {
+        e.activeAction = {
+          kind: 'doubleBite',
+          delay: 0.18,
+          range: t.range + 6,
+          halfAngle: t.halfAngle
+        }
+      }
       break
     }
 
     case 'ram': {
+      const chargeAngle = Math.atan2(t.dy, t.dx)
       e.activeAction = {
         kind: 'charge',
         targetX: t.x,
         targetY: t.y,
         dx: t.dx,
         dy: t.dy,
-        speed: 440,
+        speed: e.elite ? 540 : 510,
         hitPlayer: false,
-        angles: null
+        // Elite Snowplow: Trampling Charge + 5-Shard Forward Frost Fan
+        angles: e.elite ? buildFanAngles(chargeAngle, 5, 0.22) : null,
+        shotRange: 270,
+        shotRadius: 6,
+        chainRemaining: 0
       }
       break
     }
@@ -901,7 +974,7 @@ function executeEnemyAttack(s, e, env) {
       for (const angle of t.angles) {
         const sx = e.x + Math.cos(angle) * (e.r + 3)
         const sy = e.y + Math.sin(angle) * (e.r + 3)
-        emitShot(s, sx, sy, angle, 375, t.r, t.range)
+        emitShot(s, sx, sy, angle, e.elite ? 465 : 445, t.r, t.range)
         env.onVfx?.({
           type: 'beam',
           x0: sx,
@@ -913,6 +986,17 @@ function executeEnemyAttack(s, e, env) {
           duration: 0.24
         })
       }
+      // Elite Nib: 3-Round Burst Sniper!
+      if (e.elite && s.mode === 'play') {
+        e.activeAction = {
+          kind: 'burstShot',
+          delay: 0.11,
+          remaining: 2,
+          range: t.range,
+          r: t.r,
+          speed: 465
+        }
+      }
       break
     }
 
@@ -922,6 +1006,20 @@ function executeEnemyAttack(s, e, env) {
       const toP = normalize(s.p.x - t.x, s.p.y - t.y, e.faceX, e.faceY)
       if (toP.d <= t.r + env.playerRadius * 0.7 && env.lineClear(t.x, t.y, s.p.x, s.p.y)) {
         env.damagePlayer(toP.x, toP.y, 30)
+      }
+      // Elite Belfry: Double-Ring Shockwave (expanding outer frost blast ring!)
+      if (e.elite && s.mode === 'play') {
+        const ringCount = 6
+        const base = s.rng() * TAU
+        for (let k = 0; k < ringCount; k++) {
+          const a = base + k * (TAU / ringCount)
+          const spot = env.findOpenSpot(
+            clamp(t.x + Math.cos(a) * 108, 36, env.W - 36),
+            clamp(t.y + Math.sin(a) * 108, 36, env.H - 36),
+            18
+          )
+          emitBlast(s, spot.x, spot.y, 38, 0.72)
+        }
       }
       break
     }
@@ -934,19 +1032,19 @@ function executeEnemyAttack(s, e, env) {
         targetX: t.x,
         targetY: t.y,
         elapsed: 0,
-        duration: 0.32,
+        duration: 0.28,
         r: t.r
       }
       break
     }
 
     case 'broom': {
-      const stepDist = clearLength(s.walls, env.W, env.H, e.x, e.y, t.dx, t.dy, 12, e.r + 1)
+      const stepDist = clearLength(s.walls, env.W, env.H, e.x, e.y, t.dx, t.dy, 16, e.r + 1)
       e.x += t.dx * stepDist
       e.y += t.dy * stepDist
       env.resolveCircleWalls(e, e.r)
       env.resolveArenaBounds(e, e.r)
-      emitImpact(s, e.x + t.dx * 24, e.y + t.dy * 24, 34, 0.2)
+      emitImpact(s, e.x + (e.elite ? 0 : t.dx * 24), e.y + (e.elite ? 0 : t.dy * 24), e.elite ? t.range * 0.72 : 36, 0.22)
       env.onVfx?.({
         type: 'slash',
         x: e.x,
@@ -955,45 +1053,87 @@ function executeEnemyAttack(s, e, env) {
         range: t.range,
         halfAngle: t.halfAngle,
         color: '#7fd8ff',
-        duration: 0.3
+        duration: 0.28
       })
       if (coneHitsPlayer(s, e.x, e.y, t.dx, t.dy, t.range, t.halfAngle, env)) {
         env.damagePlayer(t.dx, t.dy, 26)
+      }
+      // Elite Briar: 360° Whirlwind Frost Sweep + 4-way frost shards!
+      if (e.elite && s.mode === 'play') {
+        const baseA = Math.atan2(t.dy, t.dx)
+        for (const a of buildRadialAngles(4, baseA)) {
+          emitShot(s, e.x + Math.cos(a) * (e.r + 3), e.y + Math.sin(a) * (e.r + 3), a, 275, 6, 250)
+        }
       }
       break
     }
 
     case 'piper': {
       for (const angle of t.angles) {
-        emitShot(s, e.x + Math.cos(angle) * (e.r + 3), e.y + Math.sin(angle) * (e.r + 3), angle, 255, t.r, t.range)
+        emitShot(s, e.x + Math.cos(angle) * (e.r + 3), e.y + Math.sin(angle) * (e.r + 3), angle, 295, t.r, t.range)
       }
       env.onVfx?.({ type: 'burst', x: e.x, y: e.y, radius: e.r + 26, color: '#a6c8ff', count: 8 })
+      // Elite Fanfare: Double-Salvo Offset Fan!
+      if (e.elite && s.mode === 'play') {
+        e.activeAction = {
+          kind: 'doubleFan',
+          delay: 0.2,
+          count: t.angles.length,
+          spread: 0.22,
+          range: t.range,
+          r: t.r,
+          speed: 305,
+          offset: 0.11
+        }
+      }
       break
     }
 
     case 'kettle': {
-      const count = s.wave >= 15 ? 3 : 2
       emitImpact(s, e.x, e.y, e.r + 16, 0.22)
       const p = s.p
-      const leadX = clamp(p.x + p.vx * 0.35, 36, env.W - 36)
-      const leadY = clamp(p.y + p.vy * 0.35, 36, env.H - 36)
+      const leadX = clamp(p.x + p.vx * 0.38, 36, env.W - 36)
+      const leadY = clamp(p.y + p.vy * 0.38, 36, env.H - 36)
       const first = env.findOpenSpot(leadX, leadY, 20)
-      emitBlast(s, first.x, first.y, 42, 1.05)
-      const baseAngle = s.rng() * TAU
-      for (let k = 1; k < count; k++) {
-        const a = baseAngle + (k - 1) * (TAU / Math.max(1, count - 1)) + (s.rng() - 0.5) * 0.5
-        const dist = 62 + s.rng() * 34
-        const spot = env.findOpenSpot(
-          clamp(p.x + Math.cos(a) * dist, 36, env.W - 36),
-          clamp(p.y + Math.sin(a) * dist, 36, env.H - 36),
-          20
-        )
-        emitBlast(s, spot.x, spot.y, 42, 1.05)
+      emitBlast(s, first.x, first.y, 42, 0.95)
+      if (e.elite) {
+        // Elite Boilover: 5-Marker Cross Mortar Carpet!
+        const base = s.rng() * (Math.PI * 0.5)
+        for (let k = 0; k < 4; k++) {
+          const a = base + k * (Math.PI * 0.5)
+          const spot = env.findOpenSpot(
+            clamp(leadX + Math.cos(a) * 60, 36, env.W - 36),
+            clamp(leadY + Math.sin(a) * 60, 36, env.H - 36),
+            20
+          )
+          emitBlast(s, spot.x, spot.y, 42, 0.95)
+        }
+      } else {
+        // Predictive 3-marker (4-marker late) mortar barrage bracketing the player's path
+        const count = s.wave >= 15 ? 4 : 3
+        const velDir = normalize(p.vx, p.vy, Math.cos(s.rng() * TAU), Math.sin(s.rng() * TAU))
+        const baseAngle = Math.atan2(velDir.y, velDir.x)
+        for (let k = 1; k < count; k++) {
+          const side = k % 2 === 1 ? 1 : -1
+          const a = baseAngle + side * (0.95 + (k > 2 ? 0.65 : 0)) + (s.rng() - 0.5) * 0.3
+          const dist = 58 + s.rng() * 28
+          const spot = env.findOpenSpot(
+            clamp(leadX + Math.cos(a) * dist, 36, env.W - 36),
+            clamp(leadY + Math.sin(a) * dist, 36, env.H - 36),
+            20
+          )
+          emitBlast(s, spot.x, spot.y, 42, 0.95)
+        }
       }
       break
     }
 
     case 'rook': {
+      const bashDist = clearLength(s.walls, env.W, env.H, e.x, e.y, t.dx, t.dy, 12, e.r + 1)
+      e.x += t.dx * bashDist
+      e.y += t.dy * bashDist
+      env.resolveCircleWalls(e, e.r)
+      env.resolveArenaBounds(e, e.r)
       emitImpact(s, e.x + t.dx * (e.r + 14), e.y + t.dy * (e.r + 14), 26, 0.2, '185,235,255')
       env.onVfx?.({
         type: 'slash',
@@ -1008,34 +1148,87 @@ function executeEnemyAttack(s, e, env) {
       if (coneHitsPlayer(s, e.x, e.y, t.dx, t.dy, t.range, t.halfAngle, env)) {
         env.damagePlayer(t.dx, t.dy, 28)
       }
+      // Elite Rook: fires a forward 3-shard frost wave on shield bash!
+      if (e.elite && s.mode === 'play') {
+        const aim = Math.atan2(t.dy, t.dx)
+        for (const a of buildFanAngles(aim, 3, 0.24)) {
+          emitShot(s, e.x + Math.cos(a) * (e.r + 4), e.y + Math.sin(a) * (e.r + 4), a, 285, 6, 235)
+        }
+      }
       break
     }
 
     case 'moth': {
       if (t.kind === 'heal') {
-        const ally = t.target
-        if (ally && s.enemies.includes(ally) && ally.hp > 0) {
-          ally.hp = Math.min(ally.maxHp, ally.hp + 2)
+        const healList = []
+        const primary = t.target
+        if (primary && s.enemies.includes(primary) && primary.hp > 0) healList.push(primary)
+        // Elite Darning Moth: Mass Mending Pulse (heals up to 3 wounded allies at once!)
+        if (e.elite) {
+          const candidates = s.enemies
+            .filter(ally => ally !== e && !healList.includes(ally) && ally.hp > 0 && ally.hp < ally.maxHp &&
+              Math.hypot(ally.x - e.x, ally.y - e.y) <= spec.range + 60)
+            .sort((a, b) => (a.hp / a.maxHp) - (b.hp / b.maxHp))
+          for (let k = 0; k < candidates.length && healList.length < 3; k++) {
+            healList.push(candidates[k])
+          }
+        }
+        for (const ally of healList) {
+          const healAmt = e.elite ? 3 : 2
+          ally.hp = Math.min(ally.maxHp, ally.hp + healAmt)
           ally.healFlash = 0.38
           emitImpact(s, ally.x, ally.y, ally.r + 22, 0.34, '110,245,195')
           env.onVfx?.({ type: 'beam', x0: e.x, y0: e.y, x1: ally.x, y1: ally.y, color: '#7ff5c8', width: 10, duration: 0.42 })
           env.onVfx?.({ type: 'burst', x: ally.x, y: ally.y, radius: ally.r + 24, color: '#7ff5c8', count: 8 })
+          env.onPopup?.(ally.x, ally.y - ally.r - 6, `+${healAmt}`, '#8dffcf', 0.95)
         }
       } else if (t.kind === 'volley') {
         for (const angle of t.angles) {
-          emitShot(s, e.x + Math.cos(angle) * (e.r + 3), e.y + Math.sin(angle) * (e.r + 3), angle, 230, t.r, t.range)
+          emitShot(s, e.x + Math.cos(angle) * (e.r + 3), e.y + Math.sin(angle) * (e.r + 3), angle, 275, t.r, t.range)
         }
       }
       break
     }
 
     case 'matron': {
-      const speed = t.speed || 250
-      for (const angle of t.angles) {
-        emitShot(s, e.x + Math.cos(angle) * (e.r + 4), e.y + Math.sin(angle) * (e.r + 4), angle, speed, t.r, t.range)
+      if (t.cage) {
+        // Pattern 3: Frost Ring Cage around the player
+        emitImpact(s, e.x, e.y, 62, 0.3, '150,225,255')
+        env.onVfx?.({ type: 'shockwave', x: e.x, y: e.y, radius: 95, color: '#a6c8ff', distort: 0.95 })
+        const count = t.enraged ? 6 : 4
+        const p = s.p
+        const leadX = clamp(p.x + p.vx * 0.25, 42, env.W - 42)
+        const leadY = clamp(p.y + p.vy * 0.25, 42, env.H - 42)
+        const base = s.rng() * TAU
+        for (let k = 0; k < count; k++) {
+          const a = base + k * (TAU / count)
+          const ringDist = k === 0 && t.enraged ? 18 : 74
+          const spot = env.findOpenSpot(
+            clamp(leadX + Math.cos(a) * ringDist, 40, env.W - 40),
+            clamp(leadY + Math.sin(a) * ringDist, 40, env.H - 40),
+            20
+          )
+          emitBlast(s, spot.x, spot.y, 42, 0.95)
+        }
+      } else {
+        const speed = t.speed || 260
+        for (const angle of t.angles) {
+          emitShot(s, e.x + Math.cos(angle) * (e.r + 4), e.y + Math.sin(angle) * (e.r + 4), angle, speed, t.r, t.range)
+        }
+        emitImpact(s, e.x, e.y, e.r + 18, 0.24)
+        env.onVfx?.({ type: 'burst', x: e.x, y: e.y, radius: e.r + 32, color: '#a6c8ff', count: 10 })
+        if (t.doubleFan) {
+          e.activeAction = {
+            kind: 'doubleFan',
+            delay: 0.22,
+            count: 7,
+            spread: 0.19,
+            range: t.range,
+            r: t.r,
+            speed: speed + 15
+          }
+        }
       }
-      emitImpact(s, e.x, e.y, e.r + 18, 0.24)
-      env.onVfx?.({ type: 'burst', x: e.x, y: e.y, radius: e.r + 32, color: '#a6c8ff', count: 10 })
       break
     }
 
@@ -1047,38 +1240,51 @@ function executeEnemyAttack(s, e, env) {
           targetY: t.y,
           dx: t.dx,
           dy: t.dy,
-          speed: 520,
+          speed: 560,
           hitPlayer: false,
           angles: t.angles,
           shotRange: t.shotRange,
-          shotRadius: t.shotRadius
+          shotRadius: t.shotRadius,
+          chainRemaining: t.chainRemaining || 0
+        }
+      } else if (t.slam) {
+        // Pattern 3: Sovereign Frost Slam + 8/10-way radial frost burst
+        emitImpact(s, e.x, e.y, t.r, 0.36, '145,225,255')
+        env.onVfx?.({ type: 'shockwave', x: e.x, y: e.y, radius: t.r * 1.45, color: '#7fd8ff', distort: 1.15, heavy: true })
+        env.onVfx?.({ type: 'burst', x: e.x, y: e.y, radius: t.r * 1.1, color: '#dff7ff', count: 12 })
+        const toP = normalize(s.p.x - e.x, s.p.y - e.y, e.faceX, e.faceY)
+        if (toP.d <= t.r + env.playerRadius * 0.65 && env.lineClear(e.x, e.y, s.p.x, s.p.y)) {
+          env.damagePlayer(toP.x, toP.y, 32)
+        }
+        for (const angle of t.angles) {
+          emitShot(s, e.x + Math.cos(angle) * (e.r + 4), e.y + Math.sin(angle) * (e.r + 4), angle, 265, 6, 300)
         }
       } else {
-        // Ice Blast Barrage
-        emitImpact(s, e.x, e.y, 64, 0.32, '150,225,255')
-        env.onVfx?.({ type: 'shockwave', x: e.x, y: e.y, radius: 110, color: '#78d8ff', distort: 1.1 })
+        // Pattern 2: Predictive Ice-Blast Cascade
+        emitImpact(s, e.x, e.y, 68, 0.32, '150,225,255')
+        env.onVfx?.({ type: 'shockwave', x: e.x, y: e.y, radius: 115, color: '#78d8ff', distort: 1.1 })
         const toP = normalize(s.p.x - e.x, s.p.y - e.y, e.faceX, e.faceY)
-        if (toP.d <= 64 + env.playerRadius * 0.65 && env.lineClear(e.x, e.y, s.p.x, s.p.y)) {
+        if (toP.d <= 68 + env.playerRadius * 0.65 && env.lineClear(e.x, e.y, s.p.x, s.p.y)) {
           env.damagePlayer(toP.x, toP.y, 28)
         }
-        const count = t.enraged ? 6 : 4
+        const count = t.enraged ? 7 : 5
         const p = s.p
         const lead = env.findOpenSpot(
           clamp(p.x + p.vx * 0.38, 40, env.W - 40),
           clamp(p.y + p.vy * 0.38, 40, env.H - 40),
           22
         )
-        emitBlast(s, lead.x, lead.y, 44, 1.05)
+        emitBlast(s, lead.x, lead.y, 44, 0.95)
         const base = s.rng() * TAU
         for (let k = 1; k < count; k++) {
           const a = base + (k - 1) * (TAU / (count - 1))
-          const ringDist = 78 + (k % 2) * 32
+          const ringDist = 72 + (k % 2) * 34
           const spot = env.findOpenSpot(
-            clamp(p.x + Math.cos(a) * ringDist, 40, env.W - 40),
-            clamp(p.y + Math.sin(a) * ringDist, 40, env.H - 40),
+            clamp(lead.x + Math.cos(a) * ringDist, 40, env.W - 40),
+            clamp(lead.y + Math.sin(a) * ringDist, 40, env.H - 40),
             22
           )
-          emitBlast(s, spot.x, spot.y, 44, 1.05)
+          emitBlast(s, spot.x, spot.y, 44, 0.95)
         }
       }
       break
@@ -1143,11 +1349,115 @@ function updateActiveAction(s, e, dt, env) {
             e.x + Math.cos(angle) * (e.r + 4),
             e.y + Math.sin(angle) * (e.r + 4),
             angle,
-            250,
+            270,
             act.shotRadius || 6,
-            act.shotRange || 260
+            act.shotRange || 275
           )
         }
+      }
+      // King Winter Phase II: immediately chain a rapid 2nd charge!
+      if (e.type === 'stag' && act.chainRemaining > 0 && s.mode === 'play') {
+        const toP = normalize(s.p.x - e.x, s.p.y - e.y, e.faceX, e.faceY)
+        const maxLen = Math.min(390, toP.d + 110)
+        const dist = clearLength(s.walls, env.W, env.H, e.x, e.y, toP.x, toP.y, maxLen, e.r + 3)
+        if (dist >= 44) {
+          const count = 10
+          e.spokePhase += Math.PI / count
+          e.faceX = toP.x
+          e.faceY = toP.y
+          e.attackTarget = {
+            kind: 'charge',
+            x: e.x + toP.x * dist,
+            y: e.y + toP.y * dist,
+            dx: toP.x,
+            dy: toP.y,
+            r: e.r + 4,
+            angles: buildRadialAngles(count, e.spokePhase),
+            shotRange: 275,
+            shotRadius: 6,
+            chainRemaining: act.chainRemaining - 1
+          }
+          e.attackWindup = 0.36
+        }
+      }
+    }
+    return true
+  }
+
+  if (act.kind === 'doubleFan') {
+    act.delay -= dt
+    turnToward(e, s.p.x, s.p.y, 10, dt)
+    if (act.delay <= 0) {
+      e.activeAction = null
+      e.attackAnim = 0.24
+      const toP = normalize(s.p.x - e.x, s.p.y - e.y, e.faceX, e.faceY)
+      const aim = Math.atan2(toP.y, toP.x) + (act.offset || 0)
+      const angles = buildFanAngles(aim, act.count, act.spread)
+      for (const angle of angles) {
+        emitShot(s, e.x + Math.cos(angle) * (e.r + 4), e.y + Math.sin(angle) * (e.r + 4), angle, act.speed, act.r, act.range)
+      }
+      emitImpact(s, e.x, e.y, e.r + 18, 0.22)
+      env.onVfx?.({ type: 'burst', x: e.x, y: e.y, radius: e.r + 34, color: '#dff7ff', count: 10 })
+    }
+    return true
+  }
+
+  if (act.kind === 'doubleBite') {
+    act.delay -= dt
+    turnToward(e, s.p.x, s.p.y, 12, dt)
+    if (act.delay <= 0) {
+      e.activeAction = null
+      e.attackAnim = 0.2
+      const toP = normalize(s.p.x - e.x, s.p.y - e.y, e.faceX, e.faceY)
+      e.faceX = toP.x
+      e.faceY = toP.y
+      const lungeDist = clearLength(s.walls, env.W, env.H, e.x, e.y, toP.x, toP.y, 22, e.r + 1)
+      e.x += toP.x * lungeDist
+      e.y += toP.y * lungeDist
+      env.resolveCircleWalls(e, e.r)
+      env.resolveArenaBounds(e, e.r)
+      emitImpact(s, e.x + toP.x * (e.r + 10), e.y + toP.y * (e.r + 10), 20, 0.18)
+      env.onVfx?.({
+        type: 'slash',
+        x: e.x,
+        y: e.y,
+        angle: Math.atan2(toP.y, toP.x),
+        range: act.range,
+        halfAngle: act.halfAngle,
+        color: '#dff7ff'
+      })
+      if (coneHitsPlayer(s, e.x, e.y, toP.x, toP.y, act.range, act.halfAngle, env)) {
+        env.damagePlayer(toP.x, toP.y, 22)
+      }
+    }
+    return true
+  }
+
+  if (act.kind === 'burstShot') {
+    act.delay -= dt
+    turnToward(e, s.p.x, s.p.y, 12, dt)
+    if (act.delay <= 0) {
+      const toP = normalize(s.p.x - e.x, s.p.y - e.y, e.faceX, e.faceY)
+      const angle = Math.atan2(toP.y, toP.x)
+      const sx = e.x + Math.cos(angle) * (e.r + 3)
+      const sy = e.y + Math.sin(angle) * (e.r + 3)
+      emitShot(s, sx, sy, angle, act.speed, act.r, act.range)
+      env.onVfx?.({
+        type: 'beam',
+        x0: sx,
+        y0: sy,
+        x1: sx + Math.cos(angle) * Math.min(act.range, 210),
+        y1: sy + Math.sin(angle) * Math.min(act.range, 210),
+        color: '#a8ebff',
+        width: 7,
+        duration: 0.2
+      })
+      act.remaining--
+      if (act.remaining <= 0) {
+        e.activeAction = null
+        e.attackAnim = 0.2
+      } else {
+        act.delay = 0.11
       }
     }
     return true
@@ -1173,6 +1483,19 @@ function updateActiveAction(s, e, dt, env) {
       if (toP.d <= act.r + env.playerRadius * 0.65 && env.lineClear(e.x, e.y, s.p.x, s.p.y)) {
         env.damagePlayer(toP.x, toP.y, 26)
       }
+      // Elite Jackfrost: spawn 3 delayed frost-spring blasts at random places around the player
+      if (e.elite && s.mode === 'play') {
+        const p = s.p
+        const baseA = s.rng() * TAU
+        for (let k = 0; k < 3; k++) {
+          const a = baseA + k * (TAU / 3) + (s.rng() - 0.5) * 0.9
+          const dist = 75 + s.rng() * 70
+          const rx = clamp(p.x + Math.cos(a) * dist, 36, env.W - 36)
+          const ry = clamp(p.y + Math.sin(a) * dist, 36, env.H - 36)
+          const spot = env.openSpot(rx, ry, 20) ? { x: rx, y: ry } : env.findOpenSpot(rx, ry, 20)
+          emitBlast(s, spot.x, spot.y, 36, 0.85)
+        }
+      }
     }
     return true
   }
@@ -1189,25 +1512,37 @@ function steerEnemy(s, e, dt, env) {
 
   switch (e.type) {
     case 'quill': {
-      if (d < 150) {
-        moveEnemyAway(s, e, dt, p, env, 0.95)
-      } else if (d > 430 || !los) {
+      if (d < 135) {
+        moveEnemyAway(s, e, dt, p, env, 1.0)
+      } else if (d > 420 || !los) {
         moveEnemyToward(s, e, dt, p, env)
       } else {
-        turnToward(e, p.x, p.y, 6, dt)
+        // Actively strafe laterally to maintain pressure & sightlines
+        const strafeAngle = Math.atan2(e.y - p.y, e.x - p.x) + e.flankSign * 0.48
+        const goal = {
+          x: clamp(p.x + Math.cos(strafeAngle) * clamp(d, 190, 320), e.r + 12, env.W - e.r - 12),
+          y: clamp(p.y + Math.sin(strafeAngle) * clamp(d, 190, 320), e.r + 12, env.H - e.r - 12)
+        }
+        if (env.openSpot(goal.x, goal.y, e.r)) {
+          moveEnemyToward(s, e, dt, goal, env, 0.72)
+        }
+        turnToward(e, p.x, p.y, 8, dt)
       }
       break
     }
 
     case 'broom': {
-      if (d > spec.range * 0.95) {
-        const flankAngle = Math.atan2(e.y - p.y, e.x - p.x) + e.flankSign * 0.68
-        const flankDist = Math.max(spec.range * 0.75, d * 0.72)
+      if (d > spec.range * 0.9) {
+        // Aggressive flank-cut straight across the player's movement path
+        const leadX = clamp(p.x + p.vx * 0.32, e.r + 12, env.W - e.r - 12)
+        const leadY = clamp(p.y + p.vy * 0.32, e.r + 12, env.H - e.r - 12)
+        const flankAngle = Math.atan2(e.y - leadY, e.x - leadX) + e.flankSign * 0.62
+        const flankDist = Math.max(spec.range * 0.65, d * 0.64)
         const flankGoal = {
-          x: clamp(p.x + Math.cos(flankAngle) * flankDist, e.r + 10, env.W - e.r - 10),
-          y: clamp(p.y + Math.sin(flankAngle) * flankDist, e.r + 10, env.H - e.r - 10)
+          x: clamp(leadX + Math.cos(flankAngle) * flankDist, e.r + 10, env.W - e.r - 10),
+          y: clamp(leadY + Math.sin(flankAngle) * flankDist, e.r + 10, env.H - e.r - 10)
         }
-        const goal = env.openSpot(flankGoal.x, flankGoal.y, e.r) ? flankGoal : p
+        const goal = env.openSpot(flankGoal.x, flankGoal.y, e.r) ? flankGoal : { x: leadX, y: leadY }
         moveEnemyToward(s, e, dt, goal, env)
       } else {
         moveEnemyToward(s, e, dt, p, env)
@@ -1216,9 +1551,20 @@ function steerEnemy(s, e, dt, env) {
     }
 
     case 'piper': {
-      if (d < 130) {
-        moveEnemyAway(s, e, dt, p, env, 0.85)
-      } else if (d > 250 || !los) {
+      if (d < 115) {
+        moveEnemyAway(s, e, dt, p, env, 0.9)
+      } else if (d > 245 || !los) {
+        moveEnemyToward(s, e, dt, p, env)
+      } else {
+        turnToward(e, p.x, p.y, 8, dt)
+      }
+      break
+    }
+
+    case 'kettle': {
+      if (d < 155) {
+        moveEnemyAway(s, e, dt, p, env, 0.95)
+      } else if (d > 370) {
         moveEnemyToward(s, e, dt, p, env)
       } else {
         turnToward(e, p.x, p.y, 6, dt)
@@ -1226,66 +1572,63 @@ function steerEnemy(s, e, dt, env) {
       break
     }
 
-    case 'kettle': {
-      if (d < 175) {
-        moveEnemyAway(s, e, dt, p, env, 0.9)
-      } else if (d > 380) {
-        moveEnemyToward(s, e, dt, p, env)
-      } else {
-        turnToward(e, p.x, p.y, 4, dt)
-      }
-      break
-    }
-
     case 'rook': {
-      turnToward(e, p.x, p.y, 4.2, dt)
-      if (d > spec.range * 0.75 || !los) {
+      // Relentless shield-first advance with faster pivot to guard frontal hits
+      turnToward(e, p.x, p.y, 6.8, dt)
+      if (d > spec.range * 0.68 || !los) {
         moveEnemyToward(s, e, dt, p, env)
       }
       break
     }
 
     case 'moth': {
-      if (d < 175) {
+      if (d < 155) {
         moveEnemyAway(s, e, dt, p, env, 1.0)
       } else {
-        const ally = findWoundedAlly(s, e, 520)
+        const ally = findWoundedAlly(s, e, 540)
         if (ally) {
           const distAlly = Math.hypot(ally.x - e.x, ally.y - e.y)
-          if (distAlly > spec.range * 0.82) {
+          if (distAlly > spec.range * 0.8) {
             moveEnemyToward(s, e, dt, ally, env)
           } else {
-            turnToward(e, ally.x, ally.y, 6, dt)
+            turnToward(e, ally.x, ally.y, 8, dt)
           }
-        } else if (d > 280 || !los) {
-          moveEnemyToward(s, e, dt, p, env, 0.85)
+        } else if (d > 255 || !los) {
+          moveEnemyToward(s, e, dt, p, env, 0.92)
         } else {
-          turnToward(e, p.x, p.y, 6, dt)
+          turnToward(e, p.x, p.y, 8, dt)
         }
       }
       break
     }
 
     case 'matron': {
-      if (d < 150) {
-        moveEnemyAway(s, e, dt, p, env, 0.8)
-      } else if (d > 320 || !los) {
+      if (d < 130) {
+        moveEnemyAway(s, e, dt, p, env, 0.9)
+      } else if (d > 290 || !los) {
         moveEnemyToward(s, e, dt, p, env)
       } else {
-        // Gentle orbital drift
-        const orbitAngle = Math.atan2(e.y - p.y, e.x - p.x) + e.flankSign * 0.55
+        // Active pressure glide orbiting Candle Girl
+        const orbitAngle = Math.atan2(e.y - p.y, e.x - p.x) + e.flankSign * 0.62
+        const targetDist = e.phase2 ? 195 : 220
         const goal = {
-          x: clamp(p.x + Math.cos(orbitAngle) * 230, e.r + 12, env.W - e.r - 12),
-          y: clamp(p.y + Math.sin(orbitAngle) * 230, e.r + 12, env.H - e.r - 12)
+          x: clamp(p.x + Math.cos(orbitAngle) * targetDist, e.r + 12, env.W - e.r - 12),
+          y: clamp(p.y + Math.sin(orbitAngle) * targetDist, e.r + 12, env.H - e.r - 12)
         }
-        moveEnemyToward(s, e, dt, env.openSpot(goal.x, goal.y, e.r) ? goal : p, env, 0.72)
+        moveEnemyToward(s, e, dt, env.openSpot(goal.x, goal.y, e.r) ? goal : p, env, e.phase2 ? 0.95 : 0.84)
       }
-      turnToward(e, p.x, p.y, 6, dt)
+      turnToward(e, p.x, p.y, 8, dt)
+      break
+    }
+
+    case 'ram': {
+      moveEnemyToward(s, e, dt, p, env)
+      if (los && d <= spec.range + 40) turnToward(e, p.x, p.y, 9, dt)
       break
     }
 
     default: {
-      // snap, ram, bell, jack, stag
+      // snap, bell, jack, stag
       moveEnemyToward(s, e, dt, p, env)
       break
     }
@@ -1306,6 +1649,23 @@ export function updateEnemies(s, dt, env) {
     e.shieldFlash = Math.max(0, e.shieldFlash - dt)
     e.healFlash = Math.max(0, e.healFlash - dt)
     e.hitCooldown = Math.max(0, e.hitCooldown - dt)
+    e.chillTimer = Math.max(0, (e.chillTimer || 0) - dt)
+
+    // Boss Phase II Enrage trigger at <= 50% HP
+    if (e.boss && !e.phase2 && e.hp > 0 && e.hp <= e.maxHp * 0.5) {
+      e.phase2 = true
+      e.flash = 0.24
+      e.speed *= 1.16
+      e.attackCooldown = Math.min(e.attackCooldown, 0.25)
+      emitImpact(s, e.x, e.y, 120, 0.42, '140,224,255')
+      env.onVfx?.({ type: 'shockwave', x: e.x, y: e.y, radius: 165, color: '#7fd8ff', distort: 1.25, heavy: true })
+      env.onVfx?.({ type: 'burst', x: e.x, y: e.y, radius: 110, color: '#dff7ff', count: 14 })
+      env.onHint?.(
+        e.type === 'matron'
+          ? 'Midnight Matron enters Phase II — relentless volleys!'
+          : 'King Winter unleashes Phase II — relentless winter!'
+      )
+    }
 
     if (e.stun > 0) {
       e.stun = Math.max(0, e.stun - dt)
@@ -1335,7 +1695,7 @@ export function updateEnemies(s, dt, env) {
       e.moveVy = (e.moveVy || 0) * idleDecay
       e.attackWindup -= dt
       if (e.type === 'rook') {
-        turnToward(e, s.p.x, s.p.y, 0.8, dt)
+        turnToward(e, s.p.x, s.p.y, 1.4, dt)
         if (e.attackTarget?.kind === 'cone') {
           e.attackTarget.dx = e.faceX
           e.attackTarget.dy = e.faceY
@@ -1473,61 +1833,83 @@ export function updateHazards(s, dt, env) {
 }
 
 export function hurtEnemy(s, e, b, speed, env) {
-  // Rook directional front shield block
+  // Rook directional front shield block — Heavy/Colossal snowballs (size >= 23) GUARD-BREAK!
   if (e.type === 'rook' && e.stun <= 0) {
     const toBall = normalize(b.x - e.x, b.y - e.y, -e.faceX, -e.faceY)
     const dot = e.faceX * toBall.x + e.faceY * toBall.y
     if (dot > 0.25) {
-      e.shieldFlash = 0.24
       const sparkX = e.x + toBall.x * (e.r + 4)
       const sparkY = e.y + toBall.y * (e.r + 4)
-      emitImpact(s, sparkX, sparkY, e.r + 12, 0.22, '185,235,255')
-      env.onVfx?.({
-        type: 'shield',
-        x: sparkX,
-        y: sparkY,
-        angle: Math.atan2(toBall.y, toBall.x),
-        radius: e.r + 22,
-        color: '#9be8ff'
-      })
-
-      // Bounce snowball off the shield
-      const bounceSpeed = Math.max(170, speed * 0.65)
-      const vn = b.vx * toBall.x + b.vy * toBall.y
-      if (vn < 0) {
-        b.vx -= 2 * vn * toBall.x
-        b.vy -= 2 * vn * toBall.y
+      if (b.size >= 23) {
+        // GUARD-BREAK! Heavy/Colossal snowball smashes straight through Rook's front shield
+        e.shieldFlash = 0.35
+        emitImpact(s, sparkX, sparkY, e.r + 20, 0.28, '155,232,255')
+        env.onVfx?.({ type: 'shockwave', x: sparkX, y: sparkY, radius: e.r + 38, color: '#9be8ff', distort: 0.85 })
+        env.onVfx?.({ type: 'burst', x: sparkX, y: sparkY, radius: e.r + 30, color: '#dff7ff', count: 12 })
+        env.onPopup?.(sparkX, sparkY - 12, 'BREAK!', '#ffd97d', 1.25)
       } else {
-        b.vx = toBall.x * bounceSpeed
-        b.vy = toBall.y * bounceSpeed
-      }
-      const curSpd = Math.hypot(b.vx, b.vy) || 1
-      b.vx = b.vx / curSpd * bounceSpeed
-      b.vy = b.vy / curSpd * bounceSpeed
-      b.punched = false
+        e.shieldFlash = 0.24
+        emitImpact(s, sparkX, sparkY, e.r + 12, 0.22, '185,235,255')
+        env.onVfx?.({
+          type: 'shield',
+          x: sparkX,
+          y: sparkY,
+          angle: Math.atan2(toBall.y, toBall.x),
+          radius: e.r + 22,
+          color: '#9be8ff'
+        })
+        env.onPopup?.(sparkX, sparkY - 10, 'BLOCKED', '#a8d4eb', 0.9)
 
-      const overlap = e.r + b.size - toBall.d + 4
-      if (overlap > 0) {
-        b.x += toBall.x * overlap
-        b.y += toBall.y * overlap
-        env.resolveCircleWalls(b, b.size, 0.2)
-        env.resolveArenaBounds(b, b.size, 0.2)
-      }
+        // Bounce snowball off the shield
+        const bounceSpeed = Math.max(170, speed * 0.65)
+        const vn = b.vx * toBall.x + b.vy * toBall.y
+        if (vn < 0) {
+          b.vx -= 2 * vn * toBall.x
+          b.vy -= 2 * vn * toBall.y
+        } else {
+          b.vx = toBall.x * bounceSpeed
+          b.vy = toBall.y * bounceSpeed
+        }
+        const curSpd = Math.hypot(b.vx, b.vy) || 1
+        b.vx = b.vx / curSpd * bounceSpeed
+        b.vy = b.vy / curSpd * bounceSpeed
+        b.punched = false
 
-      // Small pushback on rook
-      e.x -= toBall.x * 6
-      e.y -= toBall.y * 6
-      env.resolveCircleWalls(e, e.r)
-      env.resolveArenaBounds(e, e.r)
-      return { blocked: true, killed: false }
+        const overlap = e.r + b.size - toBall.d + 4
+        if (overlap > 0) {
+          b.x += toBall.x * overlap
+          b.y += toBall.y * overlap
+          env.resolveCircleWalls(b, b.size, 0.2)
+          env.resolveArenaBounds(b, b.size, 0.2)
+        }
+
+        // Small pushback on rook
+        e.x -= toBall.x * 6
+        e.y -= toBall.y * 6
+        env.resolveCircleWalls(e, e.r)
+        env.resolveArenaBounds(e, e.r)
+        return { blocked: true, killed: false }
+      }
     }
   }
 
   s.ballHits++
-  const damage = Math.max(1, 1 + Math.floor(Math.max(0, b.size - 10) / 15) + Math.floor(Math.max(0, speed - 150) / 160) + s.damage)
+  // Superlinear snowball tier damage table (Small 1, Medium 3, Heavy 6, Colossal 10)
+  const baseDamage = b.mini
+    ? (b.miniDamage || 2)
+    : b.size >= 31 ? 10 : b.size >= 23 ? 6 : b.size >= 13 ? 3 : 1
+  const speedBonus = !b.mini && speed > 340 ? 1 : 0
+  const bankMult = b.bankMultiplier || 1
+  const chillMult = (e.chillTimer || 0) > 0 ? 1.5 : 1
+  const damage = Math.max(1, Math.round((baseDamage + speedBonus + (s.damage || 0)) * bankMult * chillMult))
+
   e.hp -= damage
   e.flash = 0.16
   e.hitCooldown = 0.48
+  const isBigPop = b.size >= 31 || ((e.chillTimer || 0) > 0 && damage >= 5) || damage >= 10
+  const popColor = isBigPop ? '#ffe28a' : (b.size >= 13 || damage >= 3) ? '#9be8ff' : '#f7fcff'
+  const popScale = isBigPop ? 1.3 : (b.size >= 13 || damage >= 3) ? 1.08 : 0.95
+  env.onPopup?.(e.x, e.y - e.r - 6, String(damage), popColor, popScale)
 
   const dx = e.x - b.x
   const dy = e.y - b.y
@@ -1538,17 +1920,18 @@ export function hurtEnemy(s, e, b, speed, env) {
 
   const knockScale = e.boss ? 0.35 : e.type === 'bell' ? 0.55 : e.type === 'rook' ? 0.65 : 1
   const stunScale = e.boss ? 0.25 : e.type === 'bell' ? 0.6 : e.type === 'rook' ? 0.75 : 1
-  const shove = (95 + speed * 0.5 + b.size * 3) * s.knockbackMultiplier * knockScale
+  const baseStun = b.size >= 31 ? 1.0 : b.size >= 23 ? 0.8 : b.size >= 13 ? 0.52 : 0.28
+  const shove = (85 + speed * 0.48 + b.size * 3.4) * (s.knockbackMultiplier || 1) * knockScale
 
   e.vx += nx * shove
   e.vy += ny * shove
   e.moveVx = 0
   e.moveVy = 0
-  e.stun = (0.42 + s.stunBonus) * stunScale
+  e.stun = (baseStun + (s.stunBonus || 0)) * stunScale
   e.path = null
 
-  // Boss windups resist light hits; only heavy snowballs (> 28 radius) interrupt them
-  const interruptible = !e.boss || b.size > 28
+  // Boss windups resist light/medium/heavy hits; Colossal snowballs (>= 31) interrupt them!
+  const interruptible = !e.boss || b.size >= 31
   if (interruptible) {
     e.attackWindup = 0
     e.attackTarget = null
@@ -1575,20 +1958,27 @@ export function hurtEnemy(s, e, b, speed, env) {
     }
     s.enemies = s.enemies.filter(enemy => enemy !== e)
     s.kills++
-    return { blocked: false, killed: true }
+    return { blocked: false, killed: true, damage }
   }
-  return { blocked: false, killed: false }
+  return { blocked: false, killed: false, damage }
 }
 
 export function applySnowballAoe(s, cx, cy, ballSize, directEnemy, env) {
-  const aoeRadius = ballSize < 12 ? 0 : Math.round(24 + (ballSize - 10) * 3.8)
+  if (ballSize < 13) return { aoeRadius: 0, hits: 0 }
+  const radiusMult = s.aoeRadiusMultiplier || 1
+  const baseRadius = ballSize >= 31
+    ? 135 + Math.min(7, ballSize - 31) * 4.28
+    : ballSize >= 23
+      ? 95 + (ballSize - 23) * 4.28
+      : 55 + (ballSize - 13) * 3.33
+  const aoeRadius = Math.round(baseRadius * radiusMult)
   if (aoeRadius <= 0) return { aoeRadius: 0, hits: 0 }
 
-  emitImpact(s, cx, cy, aoeRadius, ballSize >= 22 ? 0.36 : 0.26, '155,228,255')
+  emitImpact(s, cx, cy, aoeRadius, ballSize >= 23 ? 0.36 : 0.26, '155,228,255')
 
-  const baseDamage = ballSize >= 31 ? 3 : ballSize >= 22 ? 2 : 1
-  const splashDamage = baseDamage + Math.floor((s.damage || 0) * 0.5)
-  const baseStun = clamp(0.22 + (ballSize - 12) * 0.0062, 0.22, 0.38)
+  const baseDamage = ballSize >= 31 ? 5 : ballSize >= 23 ? 3 : 2
+  const rawSplashDamage = baseDamage + Math.floor((s.damage || 0) * 0.5) + (s.aoeDamageBonus || 0)
+  const baseStun = clamp(0.26 + (ballSize - 13) * 0.014, 0.26, 0.58)
   const killed = new Set()
   let hits = 0
 
@@ -1603,8 +1993,8 @@ export function applySnowballAoe(s, cx, cy, ballSize, directEnemy, env) {
 
     const dir = normalize(dx, dy, -e.faceX, -e.faceY)
 
-    // Respect Rook's directional front shield
-    if (e.type === 'rook' && e.stun <= 0) {
+    // Respect Rook's directional front shield (unless Heavy/Colossal >= 23 guard-breaks!)
+    if (e.type === 'rook' && e.stun <= 0 && ballSize < 23) {
       const toBlastX = -dir.x
       const toBlastY = -dir.y
       const dot = e.faceX * toBlastX + e.faceY * toBlastY
@@ -1629,15 +2019,18 @@ export function applySnowballAoe(s, cx, cy, ballSize, directEnemy, env) {
       }
     }
 
+    const chillMult = (e.chillTimer || 0) > 0 ? 1.5 : 1
+    const splashDamage = Math.max(1, Math.round(rawSplashDamage * chillMult))
     hits++
     s.ballHits++
     e.hp -= splashDamage
     e.flash = 0.16
+    env.onPopup?.(e.x, e.y - e.r - 6, String(splashDamage), (e.chillTimer || 0) > 0 ? '#ffe28a' : '#b8eeff', 0.95)
 
     const knockScale = e.boss ? 0.32 : e.type === 'bell' ? 0.55 : e.type === 'rook' ? 0.65 : 1
     const stunScale = e.boss ? 0.28 : e.type === 'bell' ? 0.65 : e.type === 'rook' ? 0.75 : 1
     const falloff = clamp(1 - (d / (aoeRadius + e.r)) * 0.45, 0.55, 1)
-    const shove = (85 + ballSize * 4.2) * (s.knockbackMultiplier || 1) * knockScale * falloff
+    const shove = (85 + ballSize * 4.4) * (s.knockbackMultiplier || 1) * knockScale * falloff
 
     e.vx += dir.x * shove
     e.vy += dir.y * shove
@@ -1646,7 +2039,7 @@ export function applySnowballAoe(s, cx, cy, ballSize, directEnemy, env) {
     e.path = null
     e.stun = Math.max(e.stun, (baseStun + (s.stunBonus || 0) * 0.5) * stunScale)
 
-    const interruptible = !e.boss || ballSize >= 30
+    const interruptible = !e.boss || ballSize >= 31
     if (interruptible) {
       e.attackWindup = 0
       e.attackTarget = null

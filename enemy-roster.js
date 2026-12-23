@@ -1,92 +1,97 @@
 import { shuffleWithRng } from './random.js'
 
 // Attack range is measured center to center. Windup and cooldown are seconds.
+// HP values are tuned for superlinear snowball tiers (Small 1, Medium 3, Heavy 6, Colossal 10).
 export const ENEMIES = {
   snap: {
     name: 'Snip', role: 'Biter', tip: 'Back away when the jaws open.',
-    radius: 13, hp: 2, speed: 64, range: 53, windup: 0.48, cooldown: 1.15, boss: false
+    radius: 13, hp: 3, speed: 78, range: 55, windup: 0.42, cooldown: 0.78, boss: false
   },
   ram: {
     name: 'Snowplow', role: 'Charger', tip: 'Step sideways when the horns drop.',
-    radius: 19, hp: 4, speed: 42, range: 270, windup: 0.85, cooldown: 2, boss: false
+    radius: 19, hp: 9, speed: 52, range: 285, windup: 0.7, cooldown: 1.35, boss: false
   },
   quill: {
     name: 'Nib', role: 'Sniper', tip: 'Break the firing line behind a wall.',
-    radius: 14, hp: 2, speed: 38, range: 480, windup: 0.9, cooldown: 2.35, boss: false
+    radius: 14, hp: 3, speed: 48, range: 490, windup: 0.78, cooldown: 1.6, boss: false
   },
   bell: {
     name: 'Belfry', role: 'Area denial', tip: 'Leave the circle before the bell lands.',
-    radius: 21, hp: 5, speed: 39, range: 116, windup: 0.95, cooldown: 1.95, boss: false
+    radius: 21, hp: 12, speed: 48, range: 124, windup: 0.82, cooldown: 1.35, boss: false
   },
   jack: {
     name: 'Jackfrost', role: 'Ambusher', tip: 'Leave the landing spot as the spring coils.',
-    radius: 15, hp: 3, speed: 60, range: 185, windup: 0.9, cooldown: 2.2, boss: false
+    radius: 15, hp: 5, speed: 72, range: 205, windup: 0.78, cooldown: 1.5, boss: false
   },
   broom: {
     name: 'Briar', role: 'Flanker', tip: 'Slip behind the broom sweep.',
-    radius: 16, hp: 3, speed: 73, range: 102, windup: 0.68, cooldown: 1.45, boss: false
+    radius: 16, hp: 5, speed: 88, range: 106, windup: 0.58, cooldown: 0.98, boss: false
   },
   piper: {
     name: 'Fanfare', role: 'Spread shooter', tip: 'Back up to widen the gaps between shots.',
-    radius: 17, hp: 3, speed: 47, range: 270, windup: 0.9, cooldown: 2.3, boss: false
+    radius: 17, hp: 5, speed: 58, range: 285, windup: 0.78, cooldown: 1.55, boss: false
   },
   kettle: {
     name: 'Boilover', role: 'Mortar', tip: 'Keep moving out of the blast markers.',
-    radius: 17, hp: 3, speed: 34, range: 410, windup: 1.25, cooldown: 2.6, boss: false
+    radius: 17, hp: 6, speed: 43, range: 425, windup: 1.05, cooldown: 1.75, boss: false
   },
   rook: {
-    name: 'Rook', role: 'Shield guard', tip: 'Circle the shield to hit its back.',
-    radius: 20, hp: 5, speed: 44, range: 81, windup: 0.7, cooldown: 1.6, boss: false
+    name: 'Rook', role: 'Shield guard', tip: 'Smash the shield with a Heavy snowball or flank its back.',
+    radius: 20, hp: 10, speed: 54, range: 84, windup: 0.6, cooldown: 1.1, boss: false
   },
   moth: {
     name: 'Darning Moth', role: 'Healer', tip: 'Take out the moth before it heals its allies.',
-    radius: 14, hp: 2, speed: 53, range: 300, windup: 0.8, cooldown: 2.2, boss: false
+    radius: 14, hp: 3, speed: 64, range: 315, windup: 0.68, cooldown: 1.45, boss: false
   },
   matron: {
     name: 'Midnight Matron', role: 'Volley boss', tip: 'Dodge the fan, then slip between the spokes.',
-    radius: 26, hp: 24, speed: 52, range: 380, windup: 1.05, cooldown: 1.5, boss: true
+    radius: 26, hp: 48, speed: 66, range: 400, windup: 0.88, cooldown: 0.85, boss: true
   },
   stag: {
     name: 'King Winter', role: 'Charge boss', tip: 'Sidestep the charge. Keep moving through the ice blasts.',
-    radius: 28, hp: 42, speed: 61, range: 375, windup: 1.15, cooldown: 1.4, boss: true
+    radius: 28, hp: 78, speed: 76, range: 390, windup: 0.92, cooldown: 0.8, boss: true
   }
 }
 
-// Each array slot draws one seeded alternative. Keep the pressure on the
-// ground: at most two different shooters and one healer, even in wave 19.
+const elite = type => ({ type, elite: true })
 const pursuit = ['snap', 'jack']
 const flank = ['ram', 'broom']
-const guard = ['bell', 'rook']
 const shooter = ['quill', 'piper']
 
+// Denser tactical squad formations with Elite commanders starting Wave 4+.
 const waves = [
-  ['snap', 'snap'],
-  ['ram', 'snap'],
-  ['quill', 'snap', 'snap'],
-  ['bell', 'snap', ['ram', 'quill']],
-  ['jack', 'snap', ['bell', 'ram']],
-  ['broom', 'ram', pursuit, 'snap'],
-  ['piper', 'bell', 'snap', pursuit],
-  ['quill', 'jack', flank, 'snap', pursuit],
-  ['piper', 'quill', 'bell', flank, 'snap'],
+  // Wave 1-3: brisk opening packs
+  ['snap', 'snap', 'snap'],
+  ['ram', 'snap', 'snap', 'snap'],
+  ['quill', 'quill', 'ram', 'snap', 'snap'],
+
+  // Wave 4-9: Elite commanders & cohesive squads
+  [elite('bell'), 'ram', 'quill', 'snap', 'snap'],
+  [elite('jack'), 'jack', 'bell', 'ram', 'snap', 'snap'],
+  [elite('broom'), 'broom', 'ram', pursuit, 'snap', 'snap'],
+  [elite('piper'), 'piper', 'bell', 'jack', pursuit, 'snap', 'snap'],
+  [elite('quill'), elite('ram'), 'jack', 'broom', pursuit, 'snap', 'snap'],
+  [elite('bell'), elite('piper'), 'quill', 'broom', 'ram', pursuit, 'snap', 'snap'],
   ['matron'],
 
-  ['kettle', pursuit, flank, 'snap'],
-  ['rook', shooter, 'broom', pursuit, 'snap'],
-  ['moth', guard, flank, pursuit, 'snap'],
-  ['kettle', shooter, 'jack', 'bell', pursuit, 'snap'],
-  ['rook', 'moth', 'piper', flank, pursuit, 'snap'],
-  ['bell', 'ram', 'jack', 'broom', shooter, pursuit, 'snap'],
-  ['kettle', shooter, guard, 'broom', 'jack', pursuit, 'snap'],
-  ['moth', 'rook', 'bell', shooter, flank, 'jack', 'snap'],
-  ['ram', 'kettle', shooter, guard, 'jack', 'broom', pursuit, 'snap'],
+  // Wave 11-19: Dense multi-elite tactical formations (8-12 foes)
+  [elite('kettle'), elite('snap'), 'kettle', 'broom', 'jack', 'ram', 'snap'],
+  [elite('rook'), 'rook', 'piper', 'quill', 'broom', pursuit, 'snap', 'snap'],
+  [elite('moth'), elite('bell'), 'rook', 'ram', 'broom', pursuit, 'snap', 'snap'],
+  [elite('kettle'), elite('jack'), 'kettle', 'bell', 'piper', 'quill', pursuit, 'snap', 'snap'],
+  [elite('rook'), elite('moth'), elite('piper'), 'rook', 'bell', 'broom', 'jack', 'snap', 'snap'],
+  [elite('ram'), elite('broom'), elite('jack'), 'bell', 'ram', 'broom', 'piper', 'quill', 'snap', 'snap'],
+  [elite('kettle'), elite('rook'), elite('bell'), 'kettle', 'rook', 'piper', 'quill', 'broom', 'jack', 'snap'],
+  [elite('moth'), elite('rook'), elite('quill'), 'moth', 'rook', 'bell', 'ram', 'piper', 'broom', 'jack', 'snap'],
+  [elite('ram'), elite('kettle'), elite('rook'), elite('broom'), 'bell', 'moth', 'piper', 'quill', 'jack', 'broom', 'snap', 'snap'],
   ['stag']
 ]
 
 export function waveRoster(wave, rng) {
-  const ids = waves[wave - 1].map(slot =>
-    Array.isArray(slot) ? slot[Math.floor(rng() * slot.length)] : slot
-  )
+  const entries = waves[wave - 1].map(slot => {
+    const picked = Array.isArray(slot) ? slot[Math.floor(rng() * slot.length)] : slot
+    return typeof picked === 'string' ? { type: picked, elite: false } : { type: picked.type, elite: !!picked.elite }
+  })
   // Spawn order also controls the stagger before each enemy's first attack.
-  return shuffleWithRng(ids, rng)
+  return shuffleWithRng(entries, rng)
 }

@@ -1,4 +1,5 @@
 import atlas from './assets/sprites/candle-girl/atlas.json'
+import cutsceneAtlas from './assets/sprites/candle-girl/cutscene-atlas.json'
 import { ROLL_CONTACTS, THROW_CONTACTS } from './assets/sprites/candle-girl/anchors.js'
 
 const urls = import.meta.glob('./assets/sprites/candle-girl/*.png', {
@@ -10,9 +11,13 @@ const feetY = 15
 const directions = ['right', 'down-right', 'down', 'down-left', 'left', 'up-left', 'up', 'up-right']
 
 export async function loadCandle() {
-  await Promise.all(Object.entries(atlas.animations).map(async ([key, clip]) => {
+  const entries = Object.entries(atlas.animations).map(([key, clip]) => [key, clip.file])
+  entries.push(['cutscene', cutsceneAtlas.file])
+  await Promise.all(entries.map(async ([key, file]) => {
+    const src = urls['./assets/sprites/candle-girl/' + file]
+    if (!src) return
     const image = new Image()
-    image.src = urls['./assets/sprites/candle-girl/' + clip.file]
+    image.src = src
     await image.decode()
     sheets[key] = image
   }))
@@ -115,5 +120,26 @@ export function drawCandle(ctx, pose, position, invulnerable) {
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(sheets[pose.key], pose.frame * w, pose.row * h, w, h,
     -pivotPx.x, -pivotPx.y, w, h)
+  ctx.restore()
+}
+
+export function drawCandleCutscene(ctx, kind, progress, position) {
+  const sheet = sheets.cutscene
+  const anim = cutsceneAtlas.animations[kind]
+  if (!sheet || !anim) return
+  const clamped = Math.max(0, Math.min(1, progress))
+  const idx = Math.min(anim.frames.length - 1, Math.floor(clamped * anim.frames.length))
+  const col = anim.frames[idx]
+  const [sx, sy, sw, sh, px, py] = cutsceneAtlas.cells[anim.row][col]
+  const s = cutsceneAtlas.scale
+  ctx.save()
+  ctx.translate(position.x, position.y + feetY)
+  ctx.fillStyle = 'rgba(45,50,83,.18)'
+  ctx.beginPath()
+  ctx.ellipse(0, -1, 13, 4, 0, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.scale(s, s)
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(sheet, sx, sy, sw, sh, -px, -py, sw, sh)
   ctx.restore()
 }
