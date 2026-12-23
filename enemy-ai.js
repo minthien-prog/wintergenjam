@@ -2221,138 +2221,138 @@ export function drawBossBar(ctx, s, W, H) {
   const ratio = clamp(boss.hp / boss.maxHp, 0, 1)
   const ghostRatio = clamp(boss._displayHp / boss.maxHp, 0, 1)
   const enraged = boss.hp <= boss.maxHp * 0.5
-  const barW = 390
-  const barH = 13
+  const barW = 360
+  const barH = 12
   const x = (W - barW) / 2
-  const y = H - 36
-  const fx = x - 18
-  const fy = y - 24
-  const fw = barW + 36
-  const fh = 46
+  const fy = 12
+  const fh = 44
+  const fx = x - 16
+  const fw = barW + 32
+  const y = fy + 24
 
   ctx.save()
-  // Soft drop shadow
-  ctx.fillStyle = 'rgba(10, 8, 20, 0.45)'
+  // Crisp offset cel drop shadow
+  ctx.fillStyle = 'rgba(22, 16, 30, 0.42)'
   ctx.beginPath()
-  ctx.roundRect(fx, fy + 3, fw, fh, 10)
+  ctx.roundRect(fx, fy + 3, fw, fh, 11)
   ctx.fill()
 
-  // Deep frosted midnight-plum banner frame
+  // Royal cobalt banner fill
   const bg = ctx.createLinearGradient(fx, fy, fx, fy + fh)
-  bg.addColorStop(0, 'rgba(26, 18, 40, 0.92)')
-  bg.addColorStop(1, 'rgba(18, 13, 30, 0.90)')
+  bg.addColorStop(0, 'rgba(29, 68, 140, 0.96)')
+  bg.addColorStop(1, 'rgba(19, 45, 97, 0.96)')
   ctx.fillStyle = bg
   ctx.beginPath()
-  ctx.roundRect(fx, fy, fw, fh, 10)
+  ctx.roundRect(fx, fy, fw, fh, 11)
   ctx.fill()
 
-  // Double hairline trim: outer ice-silver + inner warm frost-gold
-  ctx.strokeStyle = 'rgba(186, 226, 248, 0.48)'
-  ctx.lineWidth = 1.25
+  // Hand-inked outer border + antique-gold inner trim
+  ctx.strokeStyle = '#2c1d2e'
+  ctx.lineWidth = 2
   ctx.beginPath()
-  ctx.roundRect(fx, fy, fw, fh, 10)
+  ctx.roundRect(fx, fy, fw, fh, 11)
   ctx.stroke()
 
-  ctx.strokeStyle = 'rgba(232, 198, 134, 0.34)'
-  ctx.lineWidth = 0.85
+  ctx.strokeStyle = 'rgba(245, 200, 81, 0.52)'
+  ctx.lineWidth = 1
   ctx.beginPath()
-  ctx.roundRect(fx + 3, fy + 3, fw - 6, fh - 6, 7.5)
+  ctx.roundRect(fx + 3, fy + 3, fw - 6, fh - 6, 8)
   ctx.stroke()
 
-  // Ornate diamond corner finials
-  const inset = 5
-  drawDiamond(ctx, fx + inset, fy + inset, 3.2, '#e8d09e', '#22192c')
-  drawDiamond(ctx, fx + fw - inset, fy + inset, 3.2, '#e8d09e', '#22192c')
-  drawDiamond(ctx, fx + inset, fy + fh - inset, 3.2, '#b8dff5', '#22192c')
-  drawDiamond(ctx, fx + fw - inset, fy + fh - inset, 3.2, '#b8dff5', '#22192c')
+  // Ornate antique-gold diamond corner finials
+  const inset = 5.5
+  drawDiamond(ctx, fx + inset, fy + inset, 3.0, '#f5c851', '#2c1d2e')
+  drawDiamond(ctx, fx + fw - inset, fy + inset, 3.0, '#f5c851', '#2c1d2e')
+  drawDiamond(ctx, fx + inset, fy + fh - inset, 3.0, '#f5c851', '#2c1d2e')
+  drawDiamond(ctx, fx + fw - inset, fy + fh - inset, 3.0, '#f5c851', '#2c1d2e')
 
   // Boss Name + Role Badge
-  ctx.font = '800 11px ui-rounded, "Trebuchet MS", system-ui, sans-serif'
+  ctx.font = '800 11.5px Georgia, "Palatino Linotype", serif'
   ctx.textAlign = 'left'
   ctx.textBaseline = 'alphabetic'
   const nameText = spec.name.toUpperCase()
-  ctx.fillStyle = '#f2f9ff'
+  ctx.fillStyle = '#fff9ea'
   ctx.fillText(nameText, x, y - 8)
 
   const nameW = ctx.measureText(nameText).width
   const roleText = spec.role.toUpperCase()
-  ctx.font = '700 9px ui-rounded, "Trebuchet MS", system-ui, sans-serif'
+  ctx.font = '700 8.5px "Trebuchet MS", system-ui, sans-serif'
   const roleW = ctx.measureText(roleText).width + 12
   const badgeX = x + nameW + 8
   const badgeY = y - 18
-  ctx.fillStyle = 'rgba(130, 196, 236, 0.16)'
-  ctx.strokeStyle = 'rgba(176, 224, 250, 0.35)'
+  ctx.fillStyle = 'rgba(245, 200, 81, 0.16)'
+  ctx.strokeStyle = 'rgba(245, 200, 81, 0.48)'
   ctx.lineWidth = 0.9
   ctx.beginPath()
   ctx.roundRect(badgeX, badgeY, roleW, 13, 6.5)
   ctx.fill()
   ctx.stroke()
-  ctx.fillStyle = '#a8dcf8'
+  ctx.fillStyle = '#ffe394'
   ctx.fillText(roleText, badgeX + 6, y - 8.5)
 
   // HP readout + Phase 2 badge on right
   ctx.textAlign = 'right'
-  ctx.font = '800 11px ui-rounded, "Trebuchet MS", system-ui, sans-serif'
+  ctx.font = '800 11px "Trebuchet MS", system-ui, sans-serif'
   const hpLabel = `${Math.max(0, boss.hp)} / ${boss.maxHp}`
-  ctx.fillStyle = '#c8ecff'
+  ctx.fillStyle = '#fff3d1'
   ctx.fillText(hpLabel, x + barW, y - 8)
   if (enraged) {
     const hpW = ctx.measureText(hpLabel).width
-    ctx.font = '800 9px ui-rounded, "Trebuchet MS", system-ui, sans-serif'
-    ctx.fillStyle = '#ff96a8'
+    ctx.font = '800 9px "Trebuchet MS", system-ui, sans-serif'
+    ctx.fillStyle = '#ff9ab0'
     ctx.fillText('PHASE II', x + barW - hpW - 10, y - 8.5)
   }
 
   // Recessed bar track
-  ctx.fillStyle = 'rgba(12, 8, 20, 0.78)'
+  ctx.fillStyle = '#0e1730'
   ctx.beginPath()
-  ctx.roundRect(x, y, barW, barH, 6.5)
+  ctx.roundRect(x, y, barW, barH, 6)
   ctx.fill()
 
   ctx.save()
   ctx.beginPath()
-  ctx.roundRect(x + 1, y + 1, barW - 2, barH - 2, 5.5)
+  ctx.roundRect(x + 1, y + 1, barW - 2, barH - 2, 5)
   ctx.clip()
 
-  // Smooth damage-drain frost-white ghost bar
+  // Smooth damage-drain warm cream ghost bar
   if (ghostRatio > ratio) {
-    ctx.fillStyle = 'rgba(226, 247, 255, 0.85)'
+    ctx.fillStyle = 'rgba(255, 245, 220, 0.88)'
     ctx.fillRect(x + 1, y + 1, (barW - 2) * ghostRatio, barH - 2)
   }
 
-  // Active glowing frost-crimson bar fill
+  // Active crimson-rose bar fill
   if (ratio > 0) {
     const fillW = Math.max(6, (barW - 2) * ratio)
     const grad = ctx.createLinearGradient(x, y, x + barW, y)
-    grad.addColorStop(0, enraged ? '#b42348' : '#a82c4e')
-    grad.addColorStop(0.55, enraged ? '#e8486c' : '#d94d6e')
-    grad.addColorStop(1, enraged ? '#ff8aa0' : '#f27990')
+    grad.addColorStop(0, enraged ? '#c41e42' : '#a82442')
+    grad.addColorStop(0.55, enraged ? '#f04b68' : '#dc4260')
+    grad.addColorStop(1, enraged ? '#ff9eb0' : '#ff889a')
     ctx.fillStyle = grad
     ctx.fillRect(x + 1, y + 1, fillW, barH - 2)
 
-    // Top frost sheen
-    ctx.fillStyle = 'rgba(255, 242, 248, 0.30)'
+    // Top sheen
+    ctx.fillStyle = 'rgba(255, 248, 232, 0.32)'
     ctx.fillRect(x + 1, y + 1, fillW, 3.2)
   }
   ctx.restore()
 
-  // Track inner rim
-  ctx.strokeStyle = 'rgba(196, 232, 252, 0.36)'
-  ctx.lineWidth = 1
+  // Track outer ink border
+  ctx.strokeStyle = '#2c1d2e'
+  ctx.lineWidth = 1.25
   ctx.beginPath()
-  ctx.roundRect(x, y, barW, barH, 6.5)
+  ctx.roundRect(x, y, barW, barH, 6)
   ctx.stroke()
 
   // Crisp 50% Phase 2 notch marker
   const midX = x + barW * 0.5
-  ctx.strokeStyle = 'rgba(240, 214, 152, 0.85)'
+  ctx.strokeStyle = '#f5c851'
   ctx.lineWidth = 1.4
   ctx.beginPath()
   ctx.moveTo(midX, y - 1.5)
   ctx.lineTo(midX, y + barH + 1.5)
   ctx.stroke()
-  drawDiamond(ctx, midX, y - 2, 2.6, '#f4dfaa', '#22192c')
-  drawDiamond(ctx, midX, y + barH + 2, 2.6, '#f4dfaa', '#22192c')
+  drawDiamond(ctx, midX, y - 2, 2.6, '#f5c851', '#2c1d2e')
+  drawDiamond(ctx, midX, y + barH + 2, 2.6, '#f5c851', '#2c1d2e')
 
   ctx.restore()
 }
