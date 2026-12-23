@@ -40,6 +40,8 @@ import {
 } from './shader-vfx.js'
 import {
   unlockAudio,
+  startBgm,
+  stopBgm,
   isMuted,
   toggleMute,
   getVolume,
@@ -739,6 +741,7 @@ function damagePlayer(nx, ny, knockback = 24) {
     }
   }
   if (s.p.hp <= 0) {
+    stopBgm(650)
     startTransition('death_out', 5.0, () => {
       startCutscene('defeat', () => {
         if (!s) return
@@ -804,6 +807,7 @@ function ballPathClear(ax, ay, bx, by, radius) {
 
 function begin() {
   if (!spritesReady || s.mode !== 'title') return
+  startBgm(false)
   setPaused(false)
   overlay.hidden = true
   hideCallout()
@@ -820,6 +824,7 @@ function begin() {
 }
 
 function finish(mode, title, message, button) {
+  if (mode === 'lost') stopBgm(300)
   cancelRoll()
   setRollSound(0, 0)
   setPaused(false)
@@ -2759,6 +2764,7 @@ if (quitTitleBtn) {
     if (pauseOverlay) pauseOverlay.hidden = true
     setRollSound(0, 0)
     reset()
+    startBgm(false)
     syncTitleUi()
   })
 }
@@ -2951,11 +2957,13 @@ window.addEventListener('keyup', e => {
   const k = e.key.toLowerCase()
   keys.delete(k)
 })
+window.addEventListener('pointerdown', () => unlockAudio(), { passive: true })
 window.addEventListener('blur', () => {
   keys.clear()
   cancelRoll()
 })
 reset()
+startBgm(false)
 const loadingScreen = document.querySelector('#loading-screen')
 const loadingBarFill = document.querySelector('#loading-bar-fill')
 const loadingStatus = document.querySelector('#loading-status')

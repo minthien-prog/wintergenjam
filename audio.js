@@ -1,7 +1,9 @@
 // Zero-dependency Web Audio API procedural winter SFX & snow-roll synthesizer.
+import bgmUrl from './assets/audio/winters-breath.mp3'
 
 const STORAGE_KEY = 'wintergenjam_muted'
 const VOLUME_STORAGE_KEY = 'wick_snow_volume'
+const BGM_BASE_VOLUME = 0.48
 
 let ctx = null
 let masterGain = null
@@ -11,6 +13,9 @@ let rollFilter = null
 let rollGain = null
 let rollSubOsc = null
 let rollSubGain = null
+let bgmAudio = null
+let bgmDesired = true
+let bgmFadeTimer = null
 let muted = false
 let volume = 0.8
 
@@ -88,8 +93,86 @@ function ensureRollNodes(ac) {
   rollSubOsc.start()
 }
 
+function clearBgmFade() {
+  if (bgmFadeTimer != null) {
+    clearInterval(bgmFadeTimer)
+    bgmFadeTimer = null
+  }
+}
+
+function getTargetBgmVolume() {
+  return muted ? 0 : Math.max(0, Math.min(1, BGM_BASE_VOLUME * volume))
+}
+
+function ensureBgmAudio() {
+  if (typeof Audio === 'undefined') return null
+  if (!bgmAudio) {
+    bgmAudio = new Audio(bgmUrl)
+    bgmAudio.loop = true
+    bgmAudio.preload = 'auto'
+    bgmAudio.volume = getTargetBgmVolume()
+  }
+  return bgmAudio
+}
+
+function tryPlayBgm() {
+  if (!bgmDesired || muted) return
+  const audio = ensureBgmAudio()
+  if (!audio) return
+  clearBgmFade()
+  audio.volume = getTargetBgmVolume()
+  if (audio.paused) {
+    audio.play().catch(() => {})
+  }
+}
+
+export function startBgm(restart = false) {
+  bgmDesired = true
+  clearBgmFade()
+  const audio = ensureBgmAudio()
+  if (!audio) return
+  if (restart) audio.currentTime = 0
+  if (muted) {
+    audio.volume = 0
+    return
+  }
+  tryPlayBgm()
+}
+
+export function stopBgm(fadeMs = 500) {
+  bgmDesired = false
+  clearBgmFade()
+  if (!bgmAudio) return
+  if (bgmAudio.paused || fadeMs <= 0 || bgmAudio.volume <= 0.001) {
+    bgmAudio.pause()
+    bgmAudio.currentTime = 0
+    bgmAudio.volume = 0
+    return
+  }
+  const startVol = bgmAudio.volume
+  const stepMs = 25
+  const totalSteps = Math.max(1, Math.ceil(fadeMs / stepMs))
+  let step = 0
+  bgmFadeTimer = setInterval(() => {
+    if (bgmDesired || !bgmAudio) {
+      clearBgmFade()
+      return
+    }
+    step += 1
+    const t = Math.min(1, step / totalSteps)
+    bgmAudio.volume = Math.max(0, startVol * (1 - t))
+    if (t >= 1) {
+      bgmAudio.pause()
+      bgmAudio.currentTime = 0
+      bgmAudio.volume = 0
+      clearBgmFade()
+    }
+  }, stepMs)
+}
+
 export function unlockAudio() {
   ensureContext()
+  if (bgmDesired && !muted) tryPlayBgm()
 }
 
 export function isMuted() {
@@ -116,6 +199,17 @@ export function setVolume(nextVolume) {
   if (masterGain && ctx) {
     masterGain.gain.setTargetAtTime(muted ? 0 : 0.42 * volume, ctx.currentTime, 0.02)
   }
+  if (bgmAudio) {
+    if (muted || !bgmDesired) {
+      clearBgmFade()
+      bgmAudio.volume = 0
+      if (muted && !bgmAudio.paused) bgmAudio.pause()
+    } else {
+      clearBgmFade()
+      bgmAudio.volume = getTargetBgmVolume()
+      if (bgmAudio.paused) tryPlayBgm()
+    }
+  }
   if (muted) setRollSound(0, 0)
   return volume
 }
@@ -127,6 +221,15 @@ export function setMuted(nextMuted) {
   } catch {}
   if (masterGain && ctx) {
     masterGain.gain.setTargetAtTime(muted ? 0 : 0.42 * volume, ctx.currentTime, 0.02)
+  }
+  if (bgmAudio) {
+    if (muted) {
+      clearBgmFade()
+      bgmAudio.volume = 0
+      bgmAudio.pause()
+    } else if (bgmDesired) {
+      tryPlayBgm()
+    }
   }
   if (muted) setRollSound(0, 0)
   return muted
