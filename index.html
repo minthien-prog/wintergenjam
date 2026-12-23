@@ -435,7 +435,8 @@ body.mode-title .hud-bar {
 /* Bottom-Center Snowball Volume Gauge Plaque */
 .volume-hud {
   position: fixed;
-  bottom: max(14px, env(safe-area-inset-bottom));
+  top: max(62px, calc(env(safe-area-inset-top) + 56px));
+  bottom: auto;
   left: 50%;
   transform: translateX(-50%);
   z-index: 24;
